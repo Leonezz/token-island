@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import SwiftUI
 
@@ -52,11 +53,13 @@ final class IslandModel: ObservableObject {
     let settings: AppSettings
     let supervisor: CollectorSupervisor
     let githubAuth: GitHubAuthCoordinator
+    let updater: AppUpdater
     let demoMode: Bool
     private let fixturePath: String?
 
     private var pollTask: Task<Void, Never>?
     private var toastTimer: MainTimer?
+    private var updaterCancellable: AnyCancellable?
     private var failures = 0
 
     var onExpansionChange: ((Bool) -> Void)?
@@ -70,7 +73,8 @@ final class IslandModel: ObservableObject {
         fixturePath: String? = nil,
         settings: AppSettings? = nil,
         supervisor: CollectorSupervisor? = nil,
-        githubAuth: GitHubAuthCoordinator? = nil
+        githubAuth: GitHubAuthCoordinator? = nil,
+        updater: AppUpdater? = nil
     ) {
         self.config = config
         self.demoMode = demoMode
@@ -80,9 +84,17 @@ final class IslandModel: ObservableObject {
         self.supervisor = supervisor ?? CollectorSupervisor()
         let auth = githubAuth ?? GitHubAuthCoordinator()
         self.githubAuth = auth
+        let resolvedUpdater = updater ?? AppUpdater()
+        self.updater = resolvedUpdater
 
         resolvedSettings.onConnectionSettingsChanged = { [weak self] in
             self?.handleConnectionSettingsChanged()
+        }
+        resolvedUpdater.onToast = { [weak self] message in
+            self?.showToast(message)
+        }
+        self.updaterCancellable = resolvedUpdater.$state.sink { [weak self] _ in
+            self?.objectWillChange.send()
         }
 
         if !demoMode {
@@ -105,6 +117,7 @@ final class IslandModel: ObservableObject {
             loadDemoData()
         } else {
             reconcileSupervisor()
+            updater.startPeriodicChecks()
             pollTask = Task { [weak self] in
                 await self?.pollLoop()
             }
@@ -114,7 +127,24 @@ final class IslandModel: ObservableObject {
     func stop() {
         pollTask?.cancel()
         pollTask = nil
+        updater.stop()
         supervisor.deactivate()
+    }
+
+    var updateState: UpdateState { updater.state }
+
+    func checkForUpdates() {
+        Task { [weak self] in
+            await self?.updater.checkForUpdates(userInitiated: true)
+        }
+    }
+
+    func installAvailableUpdate() {
+        updater.startUpdate()
+    }
+
+    func openReleaseNotes() {
+        updater.openReleasePage()
     }
 
     func restartLocalCollector() {

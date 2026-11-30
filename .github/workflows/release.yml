@@ -15,6 +15,11 @@ on:
         required: false
         default: 'macos-latest'
         type: string
+      allow_unsigned:
+        description: 'Allow ad-hoc unsigned build if Apple Developer secrets are not configured'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -75,30 +80,42 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ALLOW_UNSIGNED: ${{ inputs.allow_unsigned || false }}
         run: |
           SIGN_ENABLED="false"
           NOTARIZE_ENABLED="false"
 
-          if [[ -n "$CSC_LINK" || -n "$CSC_KEY_PASSWORD" ]]; then
-            if [[ -z "$CSC_LINK" || -z "$CSC_KEY_PASSWORD" ]]; then
-              echo "::error::Both CSC_LINK and CSC_KEY_PASSWORD must be set together for Developer ID code signing."
-              exit 1
-            fi
+          MISSING_SIGN=()
+          [[ -n "$CSC_LINK" ]] || MISSING_SIGN+=("CSC_LINK")
+          [[ -n "$CSC_KEY_PASSWORD" ]] || MISSING_SIGN+=("CSC_KEY_PASSWORD")
+
+          MISSING_NOTARIZE=()
+          [[ -n "$APPLE_ID" ]] || MISSING_NOTARIZE+=("APPLE_ID")
+          [[ -n "$APPLE_APP_SPECIFIC_PASSWORD" ]] || MISSING_NOTARIZE+=("APPLE_APP_SPECIFIC_PASSWORD")
+          [[ -n "$APPLE_TEAM_ID" ]] || MISSING_NOTARIZE+=("APPLE_TEAM_ID")
+
+          if [[ ${#MISSING_SIGN[@]} -eq 0 ]]; then
             SIGN_ENABLED="true"
+          elif [[ "$ALLOW_UNSIGNED" == "true" && ${#MISSING_SIGN[@]} -eq 2 ]]; then
+            echo "::warning::CSC_LINK is not set and allow_unsigned=true; building ad-hoc unsigned DMG/ZIP artifacts."
           else
-            echo "::warning::CSC_LINK is not set; building ad-hoc unsigned DMG/ZIP artifacts."
+            echo "::error::Missing Apple Developer signing secrets: ${MISSING_SIGN[*]}. Configure CSC_LINK, CSC_KEY_PASSWORD, APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, and APPLE_TEAM_ID in GitHub repository secrets (see docs/release.md), or run workflow_dispatch with allow_unsigned=true."
+            exit 1
           fi
 
-          if [[ -n "$APPLE_ID" || -n "$APPLE_APP_SPECIFIC_PASSWORD" ]]; then
+          if [[ ${#MISSING_NOTARIZE[@]} -eq 0 ]]; then
             if [[ "$SIGN_ENABLED" != "true" ]]; then
               echo "::error::Apple notarization requires CSC_LINK and CSC_KEY_PASSWORD to be configured."
               exit 1
             fi
-            if [[ -z "$APPLE_ID" || -z "$APPLE_APP_SPECIFIC_PASSWORD" || -z "$APPLE_TEAM_ID" ]]; then
-              echo "::error::APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, and APPLE_TEAM_ID (7Z39KUX3QC) must all be set for notarization."
+            NOTARIZE_ENABLED="true"
+          elif [[ "$SIGN_ENABLED" == "true" ]]; then
+            if [[ "$ALLOW_UNSIGNED" == "true" ]]; then
+              echo "::warning::Missing notarization secrets (${MISSING_NOTARIZE[*]}); skipping notarization because allow_unsigned=true."
+            else
+              echo "::error::Missing Apple notarization secrets: ${MISSING_NOTARIZE[*]}. All of APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, and APPLE_TEAM_ID must be set for signed releases."
               exit 1
             fi
-            NOTARIZE_ENABLED="true"
           fi
 
           echo "sign=$SIGN_ENABLED" >> "$GITHUB_OUTPUT"
@@ -116,7 +133,7 @@ jobs:
           KEYCHAIN_PATH="$RUNNER_TEMP/token-island-signing.keychain-db"
           KEYCHAIN_PASS="$(uuidgen)"
 
-          echo "$CSC_LINK" | base64 --decode > "$CERT_PATH"
+          printf '%s' "$CSC_LINK" | sed 's/^data:[^,]*,//' | tr -d '[:space:]' | base64 --decode > "$CERT_PATH"
 
           security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
@@ -124,11 +141,15 @@ jobs:
           security import "$CERT_PATH" -P "$CSC_KEY_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+          security default-keychain -d user -s "$KEYCHAIN_PATH"
 
-          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1)"
+          IDENTITIES="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH")"
+          echo "$IDENTITIES"
+
+          IDENTITY="$(printf '%s\n' "$IDENTITIES" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1)"
           if [[ -z "$IDENTITY" ]]; then
-            TEAM="${APPLE_TEAM_ID:-7Z39KUX3QC}"
-            IDENTITY="Developer ID Application: Hanzhen Hong (${TEAM})"
+            echo "::error::No valid 'Developer ID Application' signing identity found in imported CSC_LINK (.p12). Ensure the .p12 contains both the Developer ID Application certificate and its private key."
+            exit 1
           fi
           echo "Resolved signing identity: $IDENTITY"
           echo "identity=$IDENTITY" >> "$GITHUB_OUTPUT"
@@ -139,6 +160,7 @@ jobs:
         env:
           VERSION: ${{ steps.meta.outputs.version }}
           SIGN_IDENTITY: ${{ steps.keychain.outputs.identity || '-' }}
+          KEYCHAIN_PATH: ${{ steps.keychain.outputs.keychain_path || '' }}
         run: |
           DIST_DIR="release-dist"
           rm -rf "$DIST_DIR"
@@ -178,7 +200,9 @@ jobs:
           rm -f "$ZIP_PATH"
           ditto -c -k --sequesterRsrc --keepParent "apps/island-macos/build/TokenIsland.app" "$ZIP_PATH"
 
-          spctl --assess --type open --context context:primary-signature -v "$DMG_PATH" || true
+          echo "==> Verifying Gatekeeper acceptance"
+          spctl --assess --type execute -vv "apps/island-macos/build/TokenIsland.app"
+          spctl --assess --type open --context context:primary-signature -vv "$DMG_PATH"
 
       - name: Generate SHA-256 checksums
         run: |

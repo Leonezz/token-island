@@ -3,7 +3,7 @@ import SwiftUI
 // MARK: - Island surface
 //
 // Pure visual composition:
-//  - Collapsed: invisible hover hit-zone tucked inside the notch
+//  - Collapsed: compact notch-attached Dynamic Island capsule (app icon left, status icon right)
 //  - Expanded:  flush top-bezel panel (580x568) with 24pt rounded bottom corners
 
 struct IslandSurface: View {
@@ -18,9 +18,12 @@ struct IslandSurface: View {
     var serverMode: ServerMode = .local
     var endpointCaption: String = ""
     var notchSize: CGSize = DS.Size.collapsed
+    var updateState: UpdateState = .idle
     var animated: Bool = true
     var onPinToggle: () -> Void = {}
     var onCollapsedTap: (() -> Void)?
+    var onUpdateAction: () -> Void = {}
+    var onOpenReleaseNotes: () -> Void = {}
 
     private var size: CGSize { DS.Size.island(expanded: expanded, notch: notchSize) }
 
@@ -39,8 +42,11 @@ struct IslandSurface: View {
                     endpointCaption: endpointCaption,
                     notchSize: notchSize,
                     panelWidth: size.width,
+                    updateState: updateState,
                     animated: animated,
-                    onPinToggle: onPinToggle
+                    onPinToggle: onPinToggle,
+                    onUpdateAction: onUpdateAction,
+                    onOpenReleaseNotes: onOpenReleaseNotes
                 )
             } else {
                 CollapsedView(
@@ -48,6 +54,8 @@ struct IslandSurface: View {
                     status: status,
                     offline: offline,
                     size: size,
+                    notchSize: notchSize,
+                    updateState: updateState,
                     animated: animated
                 )
                 .contentShape(Rectangle())
@@ -79,9 +87,12 @@ struct IslandRootView: View {
             serverMode: model.serverMode,
             endpointCaption: model.endpointCaption,
             notchSize: model.notchSize,
+            updateState: model.updateState,
             animated: true,
             onPinToggle: { model.togglePin() },
-            onCollapsedTap: { model.expandAndPin() }
+            onCollapsedTap: { model.expandAndPin() },
+            onUpdateAction: { model.installAvailableUpdate() },
+            onOpenReleaseNotes: { model.openReleaseNotes() }
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }

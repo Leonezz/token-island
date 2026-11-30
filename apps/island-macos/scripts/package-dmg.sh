@@ -64,9 +64,9 @@ trap cleanup EXIT
 
 if [[ "$NO_BUILD" -eq 0 ]]; then
     if [[ "$UNIVERSAL" -eq 1 ]]; then
-        SIGN_IDENTITY="$SIGN_IDENTITY" VERSION="$VERSION" bash "$ISLAND_DIR/scripts/build-app.sh" --universal
+        SIGN_IDENTITY="$SIGN_IDENTITY" KEYCHAIN_PATH="${KEYCHAIN_PATH:-}" VERSION="$VERSION" bash "$ISLAND_DIR/scripts/build-app.sh" --universal
     else
-        SIGN_IDENTITY="$SIGN_IDENTITY" VERSION="$VERSION" bash "$ISLAND_DIR/scripts/build-app.sh"
+        SIGN_IDENTITY="$SIGN_IDENTITY" KEYCHAIN_PATH="${KEYCHAIN_PATH:-}" VERSION="$VERSION" bash "$ISLAND_DIR/scripts/build-app.sh"
     fi
 fi
 
@@ -103,7 +103,11 @@ fi
 
 if [[ "$SIGN_IDENTITY" != "-" && -n "$SIGN_IDENTITY" ]]; then
     echo "==> signing DMG ($SIGN_IDENTITY)"
-    codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG"
+    DMG_CODESIGN_ARGS=(--force --timestamp --sign "$SIGN_IDENTITY")
+    if [[ -n "${KEYCHAIN_PATH:-}" ]]; then
+        DMG_CODESIGN_ARGS+=(--keychain "$KEYCHAIN_PATH")
+    fi
+    codesign "${DMG_CODESIGN_ARGS[@]}" "$DMG"
 fi
 
 echo "==> hdiutil verify"

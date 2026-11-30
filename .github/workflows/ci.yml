@@ -50,8 +50,10 @@ jobs:
         run: |
           APP_BIN="apps/island-macos/build/TokenIsland.app/Contents/MacOS/TokenIsland"
           test -s "apps/island-macos/build/TokenIsland.app/Contents/Resources/collector.mjs"
+          "$APP_BIN" --snapshot /tmp/island-collapsed.png --state collapsed --scale 2
           "$APP_BIN" --snapshot /tmp/island-expanded.png --state expanded --scale 2
           "$APP_BIN" --snapshot-ui /tmp/island-ui
+          test -s /tmp/island-collapsed.png
           test -s /tmp/island-expanded.png
           test -s /tmp/island-ui/preferences.png
           test -s /tmp/island-ui/about.png

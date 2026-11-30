@@ -14,7 +14,7 @@ Configure these 5 repository secrets in `Settings → Secrets and variables → 
 | `APPLE_APP_SPECIFIC_PASSWORD` | App-specific password for `xcrun notarytool` |
 | `APPLE_TEAM_ID` | `7Z39KUX3QC` |
 
-> If `CSC_LINK` is omitted, `.github/workflows/release.yml` degrades cleanly with a warning and publishes ad-hoc signed Universal `.dmg` and `.zip` builds.
+> By default, `.github/workflows/release.yml` fails fast if any of these 5 secrets are missing so an unsigned build is never published silently. To intentionally build an ad-hoc unsigned artifact for testing, trigger **Actions → Release → Run workflow** with `allow_unsigned = true`.
 
 ## Publishing a Release
 

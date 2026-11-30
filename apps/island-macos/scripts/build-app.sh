@@ -124,9 +124,11 @@ plutil -lint "$APP/Contents/Info.plist" >/dev/null || fail "invalid Info.plist"
 
 if [[ "$SIGN_IDENTITY" != "-" && -n "$SIGN_IDENTITY" ]]; then
     echo "==> Developer ID codesign ($SIGN_IDENTITY, hardened runtime)"
-    codesign --force --deep --options runtime --timestamp \
-        --entitlements "$ENTITLEMENTS" \
-        --sign "$SIGN_IDENTITY" "$APP"
+    CODESIGN_ARGS=(--force --deep --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$SIGN_IDENTITY")
+    if [[ -n "${KEYCHAIN_PATH:-}" ]]; then
+        CODESIGN_ARGS+=(--keychain "$KEYCHAIN_PATH")
+    fi
+    codesign "${CODESIGN_ARGS[@]}" "$APP"
 else
     echo "==> ad-hoc codesign"
     codesign --force --deep --sign - "$APP"

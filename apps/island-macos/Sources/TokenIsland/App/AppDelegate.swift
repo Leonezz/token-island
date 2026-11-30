@@ -188,6 +188,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(menuItem("Restart Local Collector", action: #selector(restartLocalCollector)))
         }
         menu.addItem(.separator())
+        if let release = model.updateState.availableRelease {
+            menu.addItem(menuItem("Update to \(release.tagName)…", action: #selector(installAvailableUpdate)))
+        } else {
+            menu.addItem(menuItem("Check for Updates…", action: #selector(checkForUpdates)))
+        }
         menu.addItem(menuItem("Preferences…", action: #selector(showPreferences), keyEquivalent: ","))
         menu.addItem(menuItem("About Token Island", action: #selector(showAbout)))
         menu.addItem(.separator())
@@ -216,6 +221,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             model.expanded ? "Collapse Island" : "Open Island",
             action: #selector(toggleIslandExpanded)
         ))
+        if let release = model.updateState.availableRelease {
+            menu.addItem(menuItem("Update to \(release.tagName)…", action: #selector(installAvailableUpdate)))
+        } else {
+            menu.addItem(menuItem("Check for Updates…", action: #selector(checkForUpdates)))
+        }
         menu.addItem(menuItem("Preferences…", action: #selector(showPreferences)))
         menu.addItem(menuItem("About Token Island", action: #selector(showAbout)))
         menu.addItem(.separator())
@@ -260,6 +270,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func openCloudDashboard() {
         model.openCloudDashboard()
+    }
+
+    @objc func checkForUpdates() {
+        model.checkForUpdates()
+    }
+
+    @objc private func installAvailableUpdate() {
+        model.installAvailableUpdate()
     }
 
     @objc func showPreferences() {
