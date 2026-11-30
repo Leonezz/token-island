@@ -1,52 +1,53 @@
 import Foundation
-import Security
 
-// MARK: - macOS Keychain Credential Store & Per-Device Identity
+// MARK: - Local 0600 Credential Store & Per-Device Identity
 //
-// Stores per-device Cloud tokens (`ti_dev_...`) in the user's login Keychain so
-// `TokenIsland.app` never needs to write plaintext credentials to disk, and
-// manages `~/.token-island/device.json` so both Swift and the bundled Node
+// Stores per-device Cloud tokens (`ti_dev_...`) in `~/.token-island/credentials.json`
+// with strict owner-only permissions (0700 directory, 0600 file) so `TokenIsland.app`
+// never triggers macOS login Keychain authorization prompts on launch or across updates.
+// Also manages `~/.token-island/device.json` so both Swift and the bundled Node
 // collector report the exact same `deviceId` for multi-Mac additive sync.
 
 enum KeychainStore {
-    static let service = "com.token-island.cloud"
-    static let account = "device-api-key"
+    private struct StoredCredentials: Codable {
+        var apiKey: String
+    }
+
+    static var filePath: String {
+        if let explicitHome = ProcessInfo.processInfo.environment["TOKEN_ISLAND_HOME"], !explicitHome.isEmpty {
+            return NSString(string: explicitHome).expandingTildeInPath + "/credentials.json"
+        }
+        return IslandConfig.expandTilde("~/.token-island/credentials.json")
+    }
 
     @discardableResult
     static func saveAPIKey(_ apiKey: String) -> Bool {
         let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return false }
+        guard !trimmed.isEmpty else { return false }
 
-        let baseQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
-
-        SecItemDelete(baseQuery as CFDictionary)
-
-        var insert = baseQuery
-        insert[kSecValueData as String] = data
-        insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        let status = SecItemAdd(insert as CFDictionary, nil)
-        return status == errSecSuccess
+        let url = URL(fileURLWithPath: filePath)
+        let dir = url.deletingLastPathComponent()
+        do {
+            try FileManager.default.createDirectory(
+                at: dir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            let data = try JSONEncoder().encode(StoredCredentials(apiKey: trimmed))
+            try data.write(to: url, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            return true
+        } catch {
+            return false
+        }
     }
 
     nonisolated static func readAPIKey(fallbackConfigPath: String? = nil) -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        if status == errSecSuccess,
-           let data = item as? Data,
-           let token = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !token.isEmpty {
-            return token
+        let credURL = URL(fileURLWithPath: filePath)
+        if let data = FileManager.default.contents(atPath: credURL.path),
+           let decoded = try? JSONDecoder().decode(StoredCredentials.self, from: data) {
+            let trimmed = decoded.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
         }
 
         // Fallback to config.json if user logged in via CLI (`tokenisland login` / `register`)
@@ -63,13 +64,14 @@ enum KeychainStore {
 
     @discardableResult
     static func deleteAPIKey() -> Bool {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
-        let status = SecItemDelete(query as CFDictionary)
-        return status == errSecSuccess || status == errSecItemNotFound
+        let path = filePath
+        guard FileManager.default.fileExists(atPath: path) else { return true }
+        do {
+            try FileManager.default.removeItem(atPath: path)
+            return true
+        } catch {
+            return false
+        }
     }
 }
 
@@ -102,9 +104,9 @@ enum DeviceIdentityStore {
             return decoded
         }
 
-        var randomBytes = [UInt8](repeating: 0, count: 8)
-        _ = SecRandomCopyBytes(kSecRandomDefault, randomBytes.count, &randomBytes)
-        let hex = randomBytes.map { String(format: "%02x", $0) }.joined()
+        var rng = SystemRandomNumberGenerator()
+        let bytes = (0..<8).map { _ in UInt8.random(in: 0...255, using: &rng) }
+        let hex = bytes.map { String(format: "%02x", $0) }.joined()
         let created = LocalDeviceIdentity(
             deviceId: "dev_\(hex)",
             deviceName: hostName.isEmpty ? "Mac" : hostName,
