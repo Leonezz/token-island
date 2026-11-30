@@ -1,10 +1,11 @@
 import SwiftUI
 
-// MARK: - Precision Telemetry Design System (v4.1 — Notch-Attached)
+// MARK: - Precision Telemetry Design System (v4.2 — Notch-Attached)
 //
 // Geometry tailored for notched MacBooks:
-//  - Collapsed: invisible hover sensor tucked strictly inside the hardware notch
-//  - Expanded:  580 x 500pt flush at screen.frame.maxY (0pt top gap, 0pt top
+//  - Collapsed: compact notch-attached Dynamic Island capsule with left/right
+//               ears protruding past the camera cutout (app icon left, status right)
+//  - Expanded:  580 x 568pt flush at screen.frame.maxY (0pt top gap, 0pt top
 //               corners, 24pt continuous bottom corners, camera exclusion zone)
 
 enum DS {
@@ -12,9 +13,14 @@ enum DS {
     // MARK: Geometry
 
     enum Size {
-        /// Default notch hover-zone fallback when NSScreen metrics are unavailable.
+        /// Default hardware notch footprint when NSScreen metrics are unavailable.
         static let collapsedWidth: CGFloat = 200
         static let collapsedHeight: CGFloat = 32
+        /// Width of each collapsed Dynamic Island ear protruding past the notch.
+        static let collapsedWingWidth: CGFloat = 38
+        /// Compact collapsed pill dimensions on non-notched external displays.
+        static let collapsedCompactWidth: CGFloat = 128
+        static let collapsedCompactHeight: CGFloat = 30
         /// Spacious notch-attached interactive telemetry panel (580 x 568pt).
         static let expandedWidth: CGFloat = 580
         static let expandedHeight: CGFloat = 568
@@ -29,12 +35,16 @@ enum DS {
                 let minRequiredWidth = max(expandedWidth, notch.width + 360)
                 return CGSize(width: minRequiredWidth, height: expandedHeight)
             }
-            // Invisible hover sensor: spans the notch + 8pt below its bottom edge so
-            // macOS cursor notch-deflection never blocks hover expansion.
-            return CGSize(
-                width: max(180, notch.width + 16),
-                height: max(14, notch.height + 8)
-            )
+            if notch.height > 12 {
+                // Notched MacBook: extend symmetrically left & right of the physical
+                // camera cutout so the app icon and status icon sit cleanly beside it.
+                return CGSize(
+                    width: notch.width + collapsedWingWidth * 2,
+                    height: max(collapsedHeight, notch.height)
+                )
+            }
+            // Non-notched external monitor: compact Dynamic Island pill at top-center.
+            return CGSize(width: collapsedCompactWidth, height: collapsedCompactHeight)
         }
 
         static func bodyHeight(expanded isExpanded: Bool) -> CGFloat {
@@ -51,6 +61,8 @@ enum DS {
         static let border: CGFloat = 1
         /// Standard modal window corner radius (Preferences / About).
         static let corner: CGFloat = 12
+        /// Bottom corner radius of the collapsed Dynamic Island capsule.
+        static let collapsedBottomCorner: CGFloat = 12
         /// Bottom corner radius of the notch-attached expanded island.
         static let bottomCorner: CGFloat = 24
         static let cardCorner: CGFloat = 10

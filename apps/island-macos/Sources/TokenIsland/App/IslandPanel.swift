@@ -4,8 +4,9 @@ import SwiftUI
 // MARK: - Panel
 //
 // Borderless, non-activating NSPanel anchored flush to `screen.frame.maxY`
-// (0pt top gap). When collapsed, it acts as a 100% invisible hover sensor at
-// the hardware notch; when hovered or pinned, it expands seamlessly downward.
+// (0pt top gap). When collapsed, it displays a compact notch-attached Dynamic
+// Island capsule (app icon on the left ear, status icon on the right ear); when
+// hovered or pinned, it expands seamlessly downward.
 
 final class IslandPanel: NSPanel {
     var onEscape: (() -> Void)?

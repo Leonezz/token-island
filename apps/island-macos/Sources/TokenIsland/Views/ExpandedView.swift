@@ -21,8 +21,11 @@ struct ExpandedView: View {
     var endpointCaption: String = ""
     var notchSize: CGSize = DS.Size.collapsed
     var panelWidth: CGFloat = DS.Size.expandedWidth
+    var updateState: UpdateState = .idle
     var animated: Bool = true
     var onPinToggle: () -> Void = {}
+    var onUpdateAction: () -> Void = {}
+    var onOpenReleaseNotes: () -> Void = {}
 
     @State private var selectedDate: String?
     @State private var hoveredDate: String?
@@ -150,6 +153,11 @@ struct ExpandedView: View {
 
                 PixelDivider(color: DS.Palette.border.opacity(0.85))
 
+                if updateState.hasUpdate {
+                    updateBanner
+                    PixelDivider(color: DS.Palette.border.opacity(0.85))
+                }
+
                 VStack(alignment: .leading, spacing: 11) {
                     heroSection
 
@@ -247,6 +255,122 @@ struct ExpandedView: View {
         }
         .padding(.horizontal, DS.Space.expandedPadding)
         .frame(width: panelWidth, height: notchBarHeight)
+    }
+
+    // MARK: 1b. OTA Update Banner
+
+    @ViewBuilder
+    private var updateBanner: some View {
+        HStack(spacing: 8) {
+            switch updateState {
+            case .available(let release):
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(DS.Palette.blue)
+
+                Text("Update \(release.tagName) available")
+                    .font(DS.Typography.sans(12, weight: .semibold))
+                    .foregroundColor(DS.Palette.ink)
+                    .lineLimit(1)
+
+                Spacer(minLength: 6)
+
+                Button(action: onOpenReleaseNotes) {
+                    Text("Notes ↗")
+                        .font(DS.Typography.sans(11, weight: .medium))
+                        .foregroundColor(DS.Palette.inkDim)
+                }
+                .buttonStyle(.plain)
+
+                Button(action: onUpdateAction) {
+                    Text("Update Now")
+                        .font(DS.Typography.sans(11, weight: .semibold))
+                        .foregroundColor(DS.Palette.notchBlack)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(DS.Palette.blue)
+                        )
+                }
+                .buttonStyle(.plain)
+
+            case .downloading(let release, let progress):
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(DS.Palette.blue)
+
+                Text("Downloading \(release.tagName)… \(Int((progress * 100).rounded()))%")
+                    .font(DS.Typography.mono(11.5, weight: .medium))
+                    .foregroundColor(DS.Palette.ink)
+                    .lineLimit(1)
+
+                Spacer(minLength: 8)
+
+                GeometryReader { proxy in
+                    let w = max(6, proxy.size.width * CGFloat(max(0.05, min(1.0, progress))))
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(DS.Palette.inset)
+                        Capsule().fill(DS.Palette.blue).frame(width: w)
+                    }
+                }
+                .frame(width: 110, height: 5)
+
+            case .installing(let release):
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(DS.Palette.teal)
+
+                Text("Verifying & installing \(release.tagName)…")
+                    .font(DS.Typography.sans(12, weight: .medium))
+                    .foregroundColor(DS.Palette.teal)
+                    .lineLimit(1)
+
+                Spacer(minLength: 0)
+
+            case .failed(let message, let release) where release != nil:
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(DS.Palette.amber)
+
+                Text("Update failed: \(message)")
+                    .font(DS.Typography.sans(11.5, weight: .medium))
+                    .foregroundColor(DS.Palette.amber)
+                    .lineLimit(1)
+
+                Spacer(minLength: 6)
+
+                Button(action: onOpenReleaseNotes) {
+                    Text("Release ↗")
+                        .font(DS.Typography.sans(11, weight: .medium))
+                        .foregroundColor(DS.Palette.inkDim)
+                }
+                .buttonStyle(.plain)
+
+                Button(action: onUpdateAction) {
+                    Text("Retry")
+                        .font(DS.Typography.sans(11, weight: .semibold))
+                        .foregroundColor(DS.Palette.amber)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(DS.Palette.amber.opacity(0.15))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(DS.Palette.amber.opacity(0.55), lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+
+            default:
+                EmptyView()
+            }
+        }
+        .padding(.horizontal, DS.Space.expandedPadding)
+        .frame(height: 32)
+        .background(DS.Palette.blue.opacity(0.08))
     }
 
     // MARK: 2. Hero (Today or Focused Day)

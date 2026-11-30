@@ -1,6 +1,30 @@
 import AppKit
 import SwiftUI
 
+// MARK: - App Icon Asset
+
+enum AppIconAsset {
+    static let image: NSImage? = {
+        if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+           let image = NSImage(contentsOf: url) {
+            return image
+        }
+        if let path = Bundle.main.path(forResource: "AppIcon", ofType: "icns"),
+           let image = NSImage(contentsOfFile: path) {
+            return image
+        }
+        let executable = Bundle.main.executableURL
+            ?? URL(fileURLWithPath: CommandLine.arguments.first ?? "TokenIsland")
+        var directory = executable.deletingLastPathComponent()
+        for _ in 0..<8 {
+            let candidate = directory.appendingPathComponent("assets/appicon/icon-1024.png")
+            if let image = NSImage(contentsOf: candidate) { return image }
+            directory = directory.deletingLastPathComponent()
+        }
+        return NSApp?.applicationIconImage
+    }()
+}
+
 // MARK: - Notch-Attached & Telemetry Primitives
 
 /// Shape with sharp 0pt top corners (flush against the top screen bezel) and

@@ -16,6 +16,7 @@ enum MainMenu {
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu(title: appName)
         appMenu.addItem(item("About Token Island", #selector(AppDelegate.showAbout), target: target))
+        appMenu.addItem(item("Check for Updates…", #selector(AppDelegate.checkForUpdates), target: target))
         appMenu.addItem(.separator())
         appMenu.addItem(item("Preferences…", #selector(AppDelegate.showPreferences), target: target, key: ","))
         appMenu.addItem(.separator())
