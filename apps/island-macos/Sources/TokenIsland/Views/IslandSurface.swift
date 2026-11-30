@@ -56,10 +56,10 @@ struct IslandSurface: View {
                     size: size,
                     notchSize: notchSize,
                     updateState: updateState,
-                    animated: animated
+                    animated: animated,
+                    onTap: onCollapsedTap,
+                    onUpdateTap: onUpdateAction
                 )
-                .contentShape(Rectangle())
-                .onTapGesture { onCollapsedTap?() }
             }
         }
         .frame(width: size.width, height: size.height, alignment: .top)

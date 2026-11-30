@@ -17,8 +17,11 @@ struct CollapsedView: View {
     var notchSize: CGSize = DS.Size.collapsed
     var updateState: UpdateState = .idle
     var animated: Bool = true
+    var onTap: (() -> Void)? = nil
+    var onUpdateTap: (() -> Void)? = nil
 
     @State private var pulseBright = true
+    @State private var updateHovered = false
 
     private var wingWidth: CGFloat {
         if notchSize.height > 12 {
@@ -72,10 +75,14 @@ struct CollapsedView: View {
             shape.fill(DS.Palette.notchBlack)
 
             HStack(spacing: 0) {
-                appIconWing
-                    .frame(width: wingWidth, height: size.height, alignment: .center)
+                HStack(spacing: 0) {
+                    appIconWing
+                        .frame(width: wingWidth, height: size.height, alignment: .center)
 
-                Spacer(minLength: 0)
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+                .onTapGesture { onTap?() }
 
                 rightWing
                     .frame(width: wingWidth, height: size.height, alignment: .center)
@@ -134,22 +141,45 @@ struct CollapsedView: View {
     @ViewBuilder
     private var rightWing: some View {
         switch updateState {
-        case .available:
-            updateAvailableBadge
+        case .available(let release):
+            Button(action: { onUpdateTap?() }) {
+                updateAvailableBadge
+                    .frame(width: wingWidth, height: size.height)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { inside in updateHovered = inside }
+            .help("Click to download & install \(release.tagName)")
         case .downloading(_, let progress):
             updateDownloadingBadge(progress: progress)
+                .frame(width: wingWidth, height: size.height)
+                .contentShape(Rectangle())
+                .onTapGesture { onTap?() }
         case .installing:
             updateInstallingBadge
+                .frame(width: wingWidth, height: size.height)
+                .contentShape(Rectangle())
+                .onTapGesture { onTap?() }
         case .failed(_, let release) where release != nil:
-            updateFailedBadge
+            Button(action: { onUpdateTap?() }) {
+                updateFailedBadge
+                    .frame(width: wingWidth, height: size.height)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { inside in updateHovered = inside }
+            .help("Retry downloading \(release?.tagName ?? "update")")
         default:
             statusIconBadge
+                .frame(width: wingWidth, height: size.height)
+                .contentShape(Rectangle())
+                .onTapGesture { onTap?() }
         }
     }
 
     private var updateAvailableBadge: some View {
-        let iconOpacity: Double = animated ? (pulseBright ? 1.0 : 0.65) : 1.0
-        let ringOpacity: Double = animated ? (pulseBright ? 0.28 : 0.14) : 0.24
+        let iconOpacity: Double = updateHovered ? 1.0 : (animated ? (pulseBright ? 1.0 : 0.65) : 1.0)
+        let ringOpacity: Double = updateHovered ? 0.38 : (animated ? (pulseBright ? 0.28 : 0.14) : 0.24)
 
         return ZStack {
             Circle()
@@ -157,7 +187,7 @@ struct CollapsedView: View {
                 .frame(width: 20, height: 20)
                 .overlay(
                     Circle()
-                        .strokeBorder(DS.Palette.blue.opacity(0.55), lineWidth: 0.75)
+                        .strokeBorder(DS.Palette.blue.opacity(updateHovered ? 0.85 : 0.55), lineWidth: 0.75)
                 )
 
             Image(systemName: "arrow.down")
@@ -165,6 +195,8 @@ struct CollapsedView: View {
                 .foregroundColor(DS.Palette.blue)
                 .opacity(iconOpacity)
         }
+        .scaleEffect(updateHovered ? 1.08 : 1.0)
+        .animation(.easeOut(duration: 0.12), value: updateHovered)
     }
 
     private func updateDownloadingBadge(progress: Double) -> some View {
