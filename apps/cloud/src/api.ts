@@ -893,7 +893,7 @@ async function handleUserGet(
   if (asset === undefined) {
     const allowed = loaded ? await canReadUserAsset(request, env, loaded.user, 'page') : false;
     if (!loaded || !allowed) {
-      return new Response(renderNotFoundPage(theme, username || 'unknown'), {
+      return new Response(renderNotFoundPage(theme, username || 'unknown', base), {
         status: 404,
         headers: withSecurity(
           new Headers({
@@ -904,7 +904,11 @@ async function handleUserGet(
         ),
       });
     }
-    return htmlResponse(renderDashboardPage({ stats: loaded.stats, theme, baseUrl: base, now }));
+    const startedAt = env.startedAt ?? now;
+    const serverUptimeSec = Math.max(0, Math.round((now - startedAt) / 1000));
+    return htmlResponse(
+      renderDashboardPage({ stats: loaded.stats, theme, baseUrl: base, now, serverUptimeSec }),
+    );
   }
 
   const svgAllowed = loaded ? await canReadUserAsset(request, env, loaded.user, 'svg') : false;

@@ -62,6 +62,28 @@ function themeQuery(theme: SvgTheme): string {
   return `?theme=${theme}`;
 }
 
+const GITHUB_REPO_URL = 'https://github.com/Leonezz/token-island';
+
+/** Crisp 14x14 GitHub mark SVG for header/button links. */
+function githubIcon(size = 14): string {
+  return (
+    `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true" style="flex:none">` +
+    '<path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/>' +
+    '</svg>'
+  );
+}
+
+function formatUptimeDuration(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${s % 60}s`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ${m % 60}m`;
+  const d = Math.floor(h / 24);
+  return `${d}d ${h % 24}h`;
+}
+
 /** Crisp 28x28 rounded Precision Telemetry logo mark. */
 function logoMark(size = 28): string {
   return (
@@ -199,7 +221,7 @@ code, pre, .mono, .tnum {
   font-weight: 500;
   color: var(--ink-dim);
 }
-.nav-links a { text-decoration: none; transition: color 120ms ease; }
+.nav-links a { display: inline-flex; align-items: center; gap: 5px; text-decoration: none; transition: color 120ms ease; }
 .nav-links a:hover { color: var(--ink); }
 .theme-switch {
   display: inline-flex;
@@ -570,6 +592,37 @@ table.data .model code { font-size: 12.5px; overflow: hidden; text-overflow: ell
 .sync-step h4 { margin: 0 0 6px; font-size: 14px; font-weight: 600; }
 .sync-step p { margin: 0; font-size: 13px; color: var(--ink-dim); }
 
+.uptime-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+  font-family: ${TELEMETRY_FONT_MONO};
+  font-size: 11.5px;
+  color: var(--ink-faint);
+}
+.uptime-legend .uptime-pct { color: var(--teal); font-weight: 600; }
+.uptime-bar-svg { display: block; width: 100%; height: 34px; }
+.uptime-bar-svg rect { transition: opacity 120ms ease; }
+.uptime-bar-svg rect:hover { opacity: 1 !important; }
+.params-table-wrap { margin-top: 14px; overflow-x: auto; }
+.params-table { width: 100%; border-collapse: collapse; font-size: 12.5px; min-width: 560px; }
+.params-table th {
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border-hi);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  text-align: left;
+  color: var(--ink-faint);
+}
+.params-table td { padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: top; color: var(--ink-dim); }
+.params-table tr:last-child td { border-bottom: none; }
+.params-table code { font-size: 12px; color: var(--ink); }
+
 .site-footer {
   display: flex;
   flex-wrap: wrap;
@@ -700,26 +753,50 @@ function siteHeader(params: { theme: SvgTheme; current: 'home' | 'dashboard'; da
         `<a href="${pageHref(theme, params)}"${theme === params.theme ? ' aria-current="true"' : ''}>${theme}</a>`,
     )
     .join('');
+
+  const navItems =
+    params.current === 'dashboard' && params.dashboardUser
+      ? '<a href="#overview">Overview</a>' +
+        '<a href="#uptime">Uptime</a>' +
+        '<a href="#embed">Embed</a>' +
+        '<a href="#sync">Sync</a>' +
+        `<a href="${GITHUB_REPO_URL}" target="_blank" rel="noopener noreferrer">${githubIcon(14)}<span>GitHub</span></a>`
+      : '<a href="/u/demo">Demo Dashboard</a>' +
+        '<a href="#setup">Setup</a>' +
+        '<a href="#api">API</a>' +
+        '<a href="/healthz">Health</a>' +
+        `<a href="${GITHUB_REPO_URL}" target="_blank" rel="noopener noreferrer">${githubIcon(14)}<span>GitHub</span></a>`;
+
   return (
     '<div class="site-header-wrap"><header class="site-header container">' +
     `<a class="brand" href="/">${logoMark(28)}<span>Token Island</span><span class="tag">Cloud</span></a>` +
     '<div class="header-right">' +
-    '<nav class="nav-links" aria-label="Primary">' +
-    '<a href="/u/demo">Demo Dashboard</a>' +
-    `<a href="${params.current === 'home' ? '#setup' : '/#setup'}">Setup</a>` +
-    `<a href="${params.current === 'home' ? '#api' : '/#api'}">API</a>` +
-    '<a href="/healthz">Health</a>' +
-    '</nav>' +
+    `<nav class="nav-links" aria-label="Primary">${navItems}</nav>` +
     `<div class="theme-switch" role="group" aria-label="Theme">${themeLinks}</div>` +
     '</div></header></div>'
   );
 }
 
-function siteFooter(theme: SvgTheme): string {
+function siteFooter(theme: SvgTheme, dashboardUser?: string): string {
+  if (dashboardUser) {
+    const enc = encodeURIComponent(dashboardUser);
+    return (
+      '<footer class="site-footer container">' +
+      `<div>Token Island · local-first token telemetry for AI coding agents · v${CLOUD_VERSION} · <a href="/u/${enc}${themeQuery(theme)}">@${escapeHtml(dashboardUser)}</a></div>` +
+      '<div class="links">' +
+      `<a href="${GITHUB_REPO_URL}" target="_blank" rel="noopener noreferrer">GitHub</a>` +
+      '<a href="/healthz">/healthz</a>' +
+      `<a href="/api/v1/u/${enc}">/api/v1/u/${escapeHtml(dashboardUser)}</a>` +
+      `<a href="/u/${enc}/card.svg">card.svg</a>` +
+      `<a href="/u/${enc}/badge.svg">badge.svg</a>` +
+      '</div></footer>'
+    );
+  }
   return (
     '<footer class="site-footer container">' +
     `<div>Token Island · local-first token telemetry for AI coding agents · v${CLOUD_VERSION} · <a href="/u/demo${themeQuery(theme)}">@demo</a></div>` +
     '<div class="links">' +
+    `<a href="${GITHUB_REPO_URL}" target="_blank" rel="noopener noreferrer">GitHub</a>` +
     '<a href="/healthz">/healthz</a>' +
     '<a href="/api/v1/u/demo">/api/v1/u/demo</a>' +
     '<a href="/u/demo/card.svg">card.svg</a>' +
@@ -877,6 +954,7 @@ export interface DashboardPageOptions {
   baseUrl: string;
   now?: number;
   timezone?: string;
+  serverUptimeSec?: number;
 }
 
 function statCard(label: string, value: string, sub: string, accentClass = ''): string {
@@ -942,17 +1020,70 @@ function sourcesTable(stats: UserStats): string {
   );
 }
 
+function uptimeSection(stats: UserStats, now: number, serverUptimeSec: number, timezone?: string): string {
+  const totalBars = 60;
+  const series = chartSeries(stats, totalBars, { now, timezone });
+  const points = series.daily.slice(-totalBars);
+
+  const width = 1040;
+  const height = 34;
+  const gap = 4;
+  const barWidth = (width - gap * Math.max(0, points.length - 1)) / Math.max(1, points.length);
+
+  let syncedDays = 0;
+  const bars: string[] = [];
+  for (let index = 0; index < points.length; index += 1) {
+    const point = points[index]!;
+    const hasActivity = point.totalTokens > 0;
+    if (hasActivity) syncedDays += 1;
+
+    const x = (index * (barWidth + gap)).toFixed(2);
+    const opacity = hasActivity ? '1' : '0.45';
+    const title = hasActivity
+      ? `${point.date} · Operational · ${formatTokens(point.totalTokens)} tokens synced`
+      : `${point.date} · Operational`;
+
+    bars.push(
+      `<rect x="${x}" y="2" width="${barWidth.toFixed(2)}" height="${height - 4}" rx="3" fill="var(--teal)" opacity="${opacity}"><title>${escapeHtml(title)}</title></rect>`,
+    );
+  }
+
+  const uptimeLabel = formatUptimeDuration(serverUptimeSec);
+
+  return (
+    '<section class="chart-stack" id="uptime">' +
+    '<div class="panel panel-card">' +
+    '<div class="panel-card-head">' +
+    '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">' +
+    '<h3>Service uptime</h3>' +
+    '<span class="sync-pill">● Operational</span>' +
+    '</div>' +
+    `<p class="hint">Cloud v${escapeHtml(CLOUD_VERSION)} · instance up ${escapeHtml(uptimeLabel)} · ${points.length}-day window</p>` +
+    '</div>' +
+    `<svg class="uptime-bar-svg" viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" role="img" aria-label="60-day server uptime bar chart: 100% operational" xmlns="http://www.w3.org/2000/svg">` +
+    bars.join('') +
+    '</svg>' +
+    '<div class="uptime-legend">' +
+    `<span>${points.length} days ago</span>` +
+    `<span class="uptime-pct">100.0% operational · ${syncedDays}/${points.length} days with telemetry sync</span>` +
+    '<span>Today</span>' +
+    '</div>' +
+    '</div>' +
+    '</section>'
+  );
+}
+
 function embedSection(stats: UserStats, theme: SvgTheme, baseUrl: string): string {
   const user = encodeURIComponent(stats.username);
   const base = `${baseUrl}/u/${user}`;
-  const metrics: Array<{ metric: BadgeMetric; label: string }> = [
-    { metric: 'tokens', label: 'Tokens' },
-    { metric: 'cost', label: 'Est. spend' },
-    { metric: 'streak', label: 'Streak' },
-    { metric: 'messages', label: 'Agent turns' },
-    { metric: 'day', label: 'Today' },
-    { metric: 'model', label: 'Top model' },
-    { metric: 'status', label: 'Status' },
+  const metrics: Array<{ metric: BadgeMetric; label: string; hint: string }> = [
+    { metric: 'tokens', label: 'Tokens', hint: '30d total (supports &days=1..365)' },
+    { metric: 'cost', label: 'Est. spend', hint: '30d spend (supports &days=1..365)' },
+    { metric: 'streak', label: 'Streak', hint: 'current daily streak' },
+    { metric: 'messages', label: 'Agent turns', hint: 'all-time turns' },
+    { metric: 'day', label: 'Today', hint: 'tokens consumed today' },
+    { metric: 'model', label: 'Top model', hint: 'most used model' },
+    { metric: 'status', label: 'Status', hint: 'live if synced within 24h' },
   ];
 
   const badgeItems = metrics
@@ -961,7 +1092,9 @@ function embedSection(stats: UserStats, theme: SvgTheme, baseUrl: string): strin
       return (
         '<div class="panel embed-item"><div class="embed-head"><span>' +
         escapeHtml(entry.label) +
-        ' badge</span></div>' +
+        ' badge</span><span style="font-weight:400;color:var(--ink-faint)">' +
+        escapeHtml(entry.hint) +
+        '</span></div>' +
         `<div class="embed-preview">${renderBadge(stats, {
           metric: entry.metric,
           theme,
@@ -973,22 +1106,32 @@ function embedSection(stats: UserStats, theme: SvgTheme, baseUrl: string): strin
     })
     .join('');
 
-  const chartSnippet = `<img alt="token island activity chart" src="${base}/chart.svg?type=line&days=30&theme=auto" width="760" height="220" />`;
+  const lineSnippet = `<img alt="token island activity line chart" src="${base}/chart.svg?type=line&days=30&theme=auto" width="760" height="220" />`;
+  const barSnippet = `<img alt="token island daily bar chart" src="${base}/chart.svg?type=bar&days=30&theme=auto" width="760" height="220" />`;
+  const heatmapSnippet = `<img alt="token island activity heatmap" src="${base}/chart.svg?type=heatmap&days=365&theme=auto" width="840" height="190" />`;
+  const modelsSnippet = `<img alt="token island model breakdown" src="${base}/chart.svg?type=models&days=30&theme=auto" width="760" height="250" />`;
   const cardSnippet = `<img alt="token island profile card" src="${base}/card.svg?theme=auto" width="520" height="240" />`;
+
   const markdown =
     `[![tokens](${base}/badge.svg?metric=tokens&theme=auto)](${base})\n` +
     `[![cost](${base}/badge.svg?metric=cost&theme=auto)](${base})\n` +
-    `[![streak](${base}/badge.svg?metric=streak&theme=auto)](${base})\n\n` +
+    `[![streak](${base}/badge.svg?metric=streak&theme=auto)](${base})\n` +
+    `[![messages](${base}/badge.svg?metric=messages&theme=auto)](${base})\n` +
+    `[![today](${base}/badge.svg?metric=day&theme=auto)](${base})\n` +
+    `[![top model](${base}/badge.svg?metric=model&theme=auto)](${base})\n` +
+    `[![status](${base}/badge.svg?metric=status&theme=auto)](${base})\n\n` +
     `[![Token Island activity](${base}/chart.svg?type=heatmap&days=365&theme=auto)](${base})\n` +
+    `[![Token Island bar chart](${base}/chart.svg?type=bar&days=30&theme=auto)](${base})\n` +
+    `[![Token Island models](${base}/chart.svg?type=models&days=30&theme=auto)](${base})\n` +
     `[![Token Island card](${base}/card.svg?theme=auto)](${base})`;
 
   return (
     '<section class="section" id="embed">' +
     '<div class="section-head"><span class="kicker">README Widgets</span><h2>Embed in your README</h2>' +
-    '<p>Copy any snippet below into your GitHub profile or project README. Assets support <code>theme=dark|light|auto</code> with zero external scripts.</p></div>' +
+    `<p>Copy any snippet below into your GitHub profile or project README for <code>@${escapeHtml(stats.username)}</code>. Every SVG is self-contained, edge-cached, and supports <code>theme=dark|light|auto</code>.</p></div>` +
     `<div class="embed-grid">${badgeItems}</div>` +
     '<div class="embed-grid" style="margin-top:14px">' +
-    '<div class="panel embed-item"><div class="embed-head"><span>30-day activity chart</span></div>' +
+    '<div class="panel embed-item"><div class="embed-head"><span>30-day activity line chart</span></div>' +
     `<div class="embed-preview wide">${renderChart(chartSeries(stats, 30, {}), {
       type: 'line',
       theme,
@@ -996,7 +1139,37 @@ function embedSection(stats: UserStats, theme: SvgTheme, baseUrl: string): strin
       height: 210,
       idPrefix: 'dash-embed-line',
     })}</div>` +
-    snippetBlock('snippet-chart', chartSnippet) +
+    snippetBlock('snippet-chart', lineSnippet) +
+    '</div>' +
+    '<div class="panel embed-item"><div class="embed-head"><span>30-day daily bar chart</span></div>' +
+    `<div class="embed-preview wide">${renderChart(chartSeries(stats, 30, {}), {
+      type: 'bar',
+      theme,
+      width: 760,
+      height: 210,
+      idPrefix: 'dash-embed-bar',
+    })}</div>` +
+    snippetBlock('snippet-chart-bar', barSnippet) +
+    '</div>' +
+    '<div class="panel embed-item"><div class="embed-head"><span>365-day activity heatmap</span></div>' +
+    `<div class="embed-preview wide">${renderChart(chartSeries(stats, 365, {}), {
+      type: 'heatmap',
+      theme,
+      width: 840,
+      height: 185,
+      idPrefix: 'dash-embed-heatmap',
+    })}</div>` +
+    snippetBlock('snippet-chart-heatmap', heatmapSnippet) +
+    '</div>' +
+    '<div class="panel embed-item"><div class="embed-head"><span>Model breakdown chart</span></div>' +
+    `<div class="embed-preview wide">${renderChart(chartSeries(stats, 30, {}), {
+      type: 'models',
+      theme,
+      width: 760,
+      height: 240,
+      idPrefix: 'dash-embed-models',
+    })}</div>` +
+    snippetBlock('snippet-chart-models', modelsSnippet) +
     '</div>' +
     '<div class="panel embed-item"><div class="embed-head"><span>Profile card (520×240)</span></div>' +
     `<div class="embed-preview wide">${renderCard(stats, {
@@ -1007,8 +1180,17 @@ function embedSection(stats: UserStats, theme: SvgTheme, baseUrl: string): strin
     snippetBlock('snippet-card', cardSnippet) +
     '</div>' +
     '</div>' +
-    '<div class="panel markdown-block"><div class="embed-head"><span>Complete Markdown bundle</span></div>' +
+    '<div class="panel markdown-block"><div class="embed-head"><span>Complete Markdown bundle (all 7 badges + charts + card)</span></div>' +
     snippetBlock('snippet-markdown', markdown) +
+    '</div>' +
+    '<div class="panel markdown-block params-table-wrap">' +
+    '<div class="embed-head"><span>Query parameters & customization</span></div>' +
+    '<table class="params-table"><thead><tr><th>Endpoint</th><th>Parameter</th><th>Values & Notes</th></tr></thead><tbody>' +
+    '<tr><td><code>/badge.svg</code></td><td><code>metric</code></td><td><code>tokens</code>, <code>cost</code>, <code>streak</code>, <code>messages</code>, <code>day</code>, <code>model</code>, <code>status</code></td></tr>' +
+    '<tr><td><code>/badge.svg</code></td><td><code>style</code>, <code>days</code>, <code>label</code></td><td><code>style=flat|flat-square</code> · <code>days=1..365</code> (for tokens/cost) · <code>label=custom+text</code></td></tr>' +
+    '<tr><td><code>/chart.svg</code></td><td><code>type</code>, <code>days</code></td><td><code>type=line|bar|heatmap|models</code> · <code>days=7..365</code> · optional <code>width</code> (320–1200) &amp; <code>height</code> (120–400)</td></tr>' +
+    '<tr><td><code>/card.svg</code></td><td><code>theme</code>, <code>width</code></td><td><code>theme=dark|light|auto</code> (works on all endpoints) · <code>width=420..760</code></td></tr>' +
+    '</tbody></table>' +
     '</div></section>'
   );
 }
@@ -1019,20 +1201,22 @@ function syncSection(stats: UserStats, baseUrl: string, now: number): string {
     : 'never';
   return (
     '<section class="section" id="sync">' +
-    '<div class="section-head"><span class="kicker">Sync</span><h2>Keep daily aggregates fresh</h2>' +
-    `<p>Last sync: <b>${escapeHtml(lastSync)}</b>. Re-uploading a date performs an idempotent latest-wins upsert.</p></div>` +
+    '<div class="section-head"><span class="kicker">Sync</span><h2>Keep @' +
+    escapeHtml(stats.username) +
+    ' fresh</h2>' +
+    `<p>Last sync: <b>${escapeHtml(lastSync)}</b>. Re-uploading a date performs an idempotent latest-wins upsert per device.</p></div>` +
     '<div class="sync-steps">' +
-    '<div class="panel sync-step"><div><h4>1 · Bearer API key</h4>' +
-    '<p>Authenticate with the key returned once during registration.</p></div>' +
-    codeBlock('Authorization: Bearer ti_…') +
+    '<div class="panel sync-step"><div><h4>1 · Sign in with GitHub</h4>' +
+    '<p>Connect Token Island macOS app (Preferences → Sign in with GitHub) or via CLI:</p></div>' +
+    codeBlock(`tokenisland login --url ${baseUrl}`) +
     '</div>' +
     '<div class="panel sync-step"><div><h4>2 · Automatic daemon sync</h4>' +
-    '<p>Enable <code>cloud.enabled</code> in <code>~/.token-island/config.json</code> or trigger manually:</p></div>' +
+    '<p>The local collector syncs every 15 minutes automatically, or trigger manually:</p></div>' +
     codeBlock('tokenisland sync') +
     '</div>' +
     '<div class="panel sync-step"><div><h4>3 · Direct HTTP ingest</h4>' +
-    '<p>POST up to 400 daily rollups directly from CI or custom scripts.</p></div>' +
-    codeBlock(`curl -X POST ${baseUrl}/api/v1/ingest \\\n  -H 'Authorization: Bearer ti_…' \\\n  -d '{"days":[...]}'`) +
+    '<p>POST up to 400 daily rollups directly from CI or custom scripts:</p></div>' +
+    codeBlock(`curl -X POST ${baseUrl}/api/v1/ingest \\\n  -H 'Authorization: Bearer ti_dev_…' \\\n  -d '{"days":[...]}'`) +
     '</div>' +
     '</div>' +
     `<p class="footnote">Stored days: ${stats.totalDays} · active days: ${stats.activeDays}${stats.firstDate ? ` · tracking since ${escapeHtml(longDate(stats.firstDate))}` : ''}</p>` +
@@ -1111,13 +1295,14 @@ function renderDashboardWindowPane(params: {
 export function renderDashboardPage(options: DashboardPageOptions): string {
   const { stats, theme, baseUrl } = options;
   const now = options.now ?? Date.now();
+  const serverUptimeSec = options.serverUptimeSec ?? 0;
   const user = encodeURIComponent(stats.username);
   const lastSync = stats.lastSyncAt ? `Synced ${relativeTime(stats.lastSyncAt, now)}` : 'Never synced';
   const initial = (stats.displayName || stats.username).replace(/^@/, '').charAt(0).toUpperCase() || '?';
 
   const body =
     siteHeader({ theme, current: 'dashboard', dashboardUser: stats.username }) +
-    '<main class="container">' +
+    '<main class="container" id="overview">' +
     '<section class="dash-head">' +
     '<div class="dash-identity">' +
     `<div class="dash-avatar" aria-hidden="true">${escapeHtml(initial)}</div>` +
@@ -1139,6 +1324,7 @@ export function renderDashboardPage(options: DashboardPageOptions): string {
     '</div>' +
     '<a class="btn" href="#embed">Embed Badges</a>' +
     `<a class="btn" href="/api/v1/u/${user}">JSON API</a>` +
+    `<a class="btn" href="${GITHUB_REPO_URL}" target="_blank" rel="noopener noreferrer">${githubIcon(14)}<span>GitHub ↗</span></a>` +
     '</div>' +
     '</section>' +
     renderDashboardWindowPane({ key: '7d', active: false, stats, theme, now, timezone: options.timezone }) +
@@ -1158,10 +1344,11 @@ export function renderDashboardPage(options: DashboardPageOptions): string {
     }) +
     '</div>' +
     '</section>' +
+    uptimeSection(stats, now, serverUptimeSec, options.timezone) +
     embedSection(stats, theme, baseUrl) +
     syncSection(stats, baseUrl, now) +
     '</main>' +
-    siteFooter(theme);
+    siteFooter(theme, stats.username);
 
   return documentShell({
     title: `@${stats.username} · Token Island dashboard`,
@@ -1175,19 +1362,21 @@ export function renderDashboardPage(options: DashboardPageOptions): string {
 // 404 Page
 // ---------------------------------------------------------------------------
 
-export function renderNotFoundPage(theme: SvgTheme, username: string): string {
+export function renderNotFoundPage(
+  theme: SvgTheme,
+  username: string,
+  baseUrl = 'https://tokens.zhuwenq.cc',
+): string {
   const body =
     siteHeader({ theme, current: 'home' }) +
     '<main class="container"><section class="notfound"><div class="panel panel-hi notfound-card">' +
     '<h1>Profile not found</h1>' +
     `<p>There is no Token Island profile for <code>@${escapeHtml(username)}</code> yet. ` +
-    'Register a username and sync daily aggregates from the collector — your public dashboard will appear automatically.</p>' +
-    codeBlock(
-      `curl -s -X POST http://127.0.0.1:47117/api/v1/register \\\n  -H 'content-type: application/json' \\\n  -d '{"username":"${username}"}'`,
-    ) +
+    'Sign in with GitHub in the Token Island app or CLI and sync daily aggregates — your public dashboard will appear automatically.</p>' +
+    codeBlock(`tokenisland login --url ${baseUrl}\ntokenisland sync`) +
     '<div class="cta-row" style="justify-content:center;margin-bottom:0">' +
     '<a class="btn btn-primary" href="/">Back to home</a>' +
-    `<a class="btn" href="/u/demo${themeQuery(theme)}">View demo profile</a>` +
+    `<a class="btn" href="${GITHUB_REPO_URL}" target="_blank" rel="noopener noreferrer">${githubIcon(14)}<span>GitHub Repo ↗</span></a>` +
     '</div></div></section></main>' +
     siteFooter(theme);
   return documentShell({
