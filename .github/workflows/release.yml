@@ -185,6 +185,10 @@ jobs:
           DMG_PATH: ${{ steps.package.outputs.dmg_path }}
           ZIP_PATH: ${{ steps.package.outputs.zip_path }}
         run: |
+          APPLE_ID="$(printf '%s' "$APPLE_ID" | tr -d '[:space:]')"
+          APPLE_APP_SPECIFIC_PASSWORD="$(printf '%s' "$APPLE_APP_SPECIFIC_PASSWORD" | tr -d '[:space:]')"
+          APPLE_TEAM_ID="$(printf '%s' "$APPLE_TEAM_ID" | tr -d '[:space:]')"
+
           echo "==> Submitting DMG to Apple Notary Service (Team $APPLE_TEAM_ID)"
           xcrun notarytool submit "$DMG_PATH" \
             --apple-id "$APPLE_ID" \
