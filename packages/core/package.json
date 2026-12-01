@@ -1,6 +1,6 @@
 {
   "name": "@token-island/core",
-  "version": "0.5.3",
+  "version": "0.5.4",
   "private": true,
   "description": "Shared types, pricing, aggregation and formatting for Token Island.",
   "type": "module",
