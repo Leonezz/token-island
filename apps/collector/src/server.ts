@@ -43,6 +43,8 @@ export interface CollectorServerContext {
   scan: (source?: CollectorSourceId) => void;
   /** Manual cloud sync trigger; null in demo mode. */
   sync: (() => Promise<SyncResult>) | null;
+  /** Optional liveness check (e.g. threadpool / scanner watchdog). */
+  health?: () => { ok: boolean; error?: string | null };
   now?: () => number;
 }
 
@@ -200,8 +202,10 @@ async function handleRequest(
     if (method !== 'GET') return methodNotAllowed(response, 'GET');
     const now = nowFn();
     const stats = ctx.stats();
-    sendJson(response, 200, {
-      ok: true,
+    const liveness = ctx.health ? ctx.health() : { ok: true, error: null };
+    sendJson(response, liveness.ok ? 200 : 503, {
+      ok: liveness.ok,
+      ...(liveness.error ? { error: liveness.error } : {}),
       version: ctx.version,
       uptimeSec: Math.max(0, Math.floor((now - ctx.startedAt) / 1000)),
       port,

@@ -135,8 +135,8 @@ async function main(): Promise<number> {
 
 try {
   const code = await main();
-  if (code !== 0) process.exitCode = code;
+  process.exit(code);
 } catch (error) {
   console.error(error instanceof Error ? error.message : String(error));
-  process.exitCode = 1;
+  process.exit(1);
 }

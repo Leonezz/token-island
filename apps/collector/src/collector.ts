@@ -6,6 +6,7 @@
  *   status    print the running collector's /api/health JSON (or "offline")
  */
 
+import { promises as fsPromises } from 'node:fs';
 import {
   EventAggregator,
   SOURCE_IDS,
@@ -225,10 +226,20 @@ async function runDaemon(config: LoadedConfig, store: Store, parentPid?: number)
   let shuttingDown = false;
   let scanTimer: NodeJS.Timeout | null = null;
   let parentWatchTimer: NodeJS.Timeout | null = null;
+  let watchdogTimer: NodeJS.Timeout | null = null;
+  let watchdogError: string | null = null;
+  let activeScanId = 0;
+  let nextScanId = 0;
+  let observedScanId = 0;
+  let stuckScanTicks = 0;
+  let statProbeInFlight = false;
+  let statProbeStuckTicks = 0;
   const notifiedError = new Map<string, string | null>();
 
   const scanNow = async (source?: CollectorSourceId): Promise<void> => {
     if (scanner.isRunning) return;
+    nextScanId += 1;
+    activeScanId = nextScanId;
     try {
       const pass = await scanner.scanAll(source);
       if (pass.busy) return;
@@ -244,6 +255,8 @@ async function runDaemon(config: LoadedConfig, store: Store, parentPid?: number)
     } catch (error) {
       if (shuttingDown) return;
       console.error(`[${clock()}] scan failed: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      activeScanId = 0;
     }
   };
 
@@ -263,6 +276,7 @@ async function runDaemon(config: LoadedConfig, store: Store, parentPid?: number)
       void scanNow(source);
     },
     sync: () => cloud.syncNow(),
+    health: () => ({ ok: watchdogError === null, error: watchdogError }),
   };
   const server = await createCollectorServer(context, { port: config.port });
 
@@ -272,11 +286,12 @@ async function runDaemon(config: LoadedConfig, store: Store, parentPid?: number)
     console.log(`[${clock()}] ${signal} received, shutting down`);
     if (scanTimer) clearInterval(scanTimer);
     if (parentWatchTimer) clearInterval(parentWatchTimer);
+    if (watchdogTimer) clearInterval(watchdogTimer);
     cloud.stop();
     try {
       await server.close();
       const deadline = Date.now() + 3_000;
-      while (scanner.isRunning && Date.now() < deadline) {
+      while (scanner.isRunning && Date.now() < deadline && watchdogError === null) {
         await new Promise((done) => setTimeout(done, 25));
       }
     } finally {
@@ -285,20 +300,66 @@ async function runDaemon(config: LoadedConfig, store: Store, parentPid?: number)
   };
 
   return await new Promise<number>((resolve) => {
-    const onSignal = (signal: string): void => {
-      void shutdown(signal).then(() => resolve(0));
+    const onSignal = (signal: string, exitCode = 0): void => {
+      void shutdown(signal).then(() => resolve(exitCode));
     };
-    process.once('SIGINT', () => onSignal('SIGINT'));
-    process.once('SIGTERM', () => onSignal('SIGTERM'));
+    process.once('SIGINT', () => onSignal('SIGINT', 0));
+    process.once('SIGTERM', () => onSignal('SIGTERM', 0));
 
     if (parentPid && parentPid > 1) {
       parentWatchTimer = setInterval(() => {
         if (!isProcessAlive(parentPid)) {
-          onSignal('PARENT_EXIT');
+          onSignal('PARENT_EXIT', 0);
         }
       }, 2_500);
       parentWatchTimer.unref?.();
     }
+
+    // Liveness watchdog: detects wedged libuv threadpool completions (e.g. lost
+    // uv_async wakeup stalling fs.promises.* and dns.lookup) or a scan wedged
+    // across >20 awake 15s ticks (5 minutes), exiting cleanly so the supervisor
+    // spawns a fresh collector.
+    watchdogTimer = setInterval(() => {
+      if (shuttingDown) return;
+      if (scanner.isRunning && activeScanId !== 0) {
+        if (activeScanId === observedScanId) {
+          stuckScanTicks += 1;
+        } else {
+          observedScanId = activeScanId;
+          stuckScanTicks = 0;
+        }
+        if (stuckScanTicks >= 20) {
+          watchdogError = 'scanner wedged for over 5 minutes';
+          console.error(`[${clock()}] watchdog: ${watchdogError}; exiting for restart`);
+          onSignal('WATCHDOG', 1);
+          return;
+        }
+      } else {
+        observedScanId = 0;
+        stuckScanTicks = 0;
+      }
+
+      if (statProbeInFlight) {
+        statProbeStuckTicks += 1;
+        if (statProbeStuckTicks >= 2) {
+          watchdogError = 'libuv threadpool completion unresponsive';
+          console.error(`[${clock()}] watchdog: ${watchdogError}; exiting for restart`);
+          onSignal('WATCHDOG', 1);
+        }
+        return;
+      }
+
+      statProbeInFlight = true;
+      statProbeStuckTicks = 0;
+      fsPromises
+        .stat(config.dbPath)
+        .catch(() => null)
+        .finally(() => {
+          statProbeInFlight = false;
+          statProbeStuckTicks = 0;
+        });
+    }, 15_000);
+    watchdogTimer.unref?.();
 
     console.log(
       `token-island collector ${VERSION} listening on http://127.0.0.1:${server.port} (db ${config.dbPath}, ${bootEvents} events, tz ${config.timezone})`,

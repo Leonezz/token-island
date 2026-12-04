@@ -256,3 +256,44 @@ test('sync: cloud config is re-read on every sync (register while daemon runs)',
     cleanupDir(storeDir);
   }
 });
+
+test('sync: formats underlying error.cause code and message into lastError', async () => {
+  const stateDir = tempDir('ti-sync-cause-state-');
+  const storeDir = tempDir('ti-sync-cause-store-');
+  writeConfig(stateDir, {
+    enabled: true,
+    url: 'https://tokens.example.invalid',
+    apiKey: 'ti_test_key',
+    autoSync: false,
+  });
+  const config = loadConfig({ env: { TOKEN_ISLAND_HOME: stateDir }, homeDir: stateDir });
+  const store = new Store(path.join(storeDir, 'data.db'));
+  const aggregator = new EventAggregator({ timezone: 'UTC' });
+  aggregator.addMany(fixtureEvents());
+  const cause = Object.assign(
+    new Error('Connect Timeout Error (attempted address: tokens.example.invalid:443, timeout: 10000ms)'),
+    { code: 'UND_ERR_CONNECT_TIMEOUT' },
+  );
+  const sync = new CloudSync({
+    configPath: config.configPath,
+    cloud: config.cloud,
+    store,
+    getDays: (): CloudDay[] => aggregator.cloudDays({ maxDays: 400 }),
+    timezone: () => 'UTC',
+    fetchImpl: async () => {
+      throw new TypeError('fetch failed', { cause });
+    },
+  });
+  try {
+    const result = await sync.syncNow();
+    assert.equal(result.ok, false);
+    assert.ok(result.error?.includes('fetch failed'));
+    assert.ok(result.error?.includes('UND_ERR_CONNECT_TIMEOUT'));
+    assert.ok(result.error?.includes('Connect Timeout Error'));
+    assert.equal(store.getKv('cloud.lastError'), result.error);
+  } finally {
+    store.close();
+    cleanupDir(stateDir);
+    cleanupDir(storeDir);
+  }
+});

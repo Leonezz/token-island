@@ -180,7 +180,10 @@ else
     if ! launchctl load -w "$PLIST" 2>/dev/null; then
         launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null || true
     fi
-    open "$TARGET_APP" 2>/dev/null || true
+    sleep 0.5
+    if ! pgrep -f "$TARGET_APP/Contents/MacOS/$APP_NAME" >/dev/null 2>&1; then
+        open "$TARGET_APP" 2>/dev/null || true
+    fi
 fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then

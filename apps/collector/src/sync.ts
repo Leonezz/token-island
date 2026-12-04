@@ -19,6 +19,7 @@ import { VERSION } from './version.js';
 
 const MAX_ERROR_LENGTH = 300;
 const DEBOUNCE_MS = 60_000;
+const STARTUP_RETRY_MS = 5_000;
 const REQUEST_TIMEOUT_MS = 30_000;
 
 export interface SyncKeyValueStore {
@@ -54,6 +55,31 @@ function truncate(message: string): string {
   return message.length > MAX_ERROR_LENGTH ? `${message.slice(0, MAX_ERROR_LENGTH)}…` : message;
 }
 
+export function formatSyncError(caught: unknown): string {
+  if (!(caught instanceof Error)) return truncate(String(caught));
+  const base = caught.message || caught.name || 'sync failed';
+  const cause = (caught as Error & { cause?: unknown }).cause;
+  if (!cause) return truncate(base);
+  if (cause instanceof Error) {
+    const code = typeof (cause as Error & { code?: unknown }).code === 'string'
+      ? ((cause as Error & { code?: string }).code ?? '')
+      : '';
+    const detail = cause.message || cause.name || '';
+    if (code && detail && !detail.includes(code)) {
+      return truncate(`${base} (${code}: ${detail})`);
+    }
+    if (detail && detail !== base) {
+      return truncate(`${base} (${detail})`);
+    }
+    if (code) {
+      return truncate(`${base} (${code})`);
+    }
+    return truncate(base);
+  }
+  const causeText = String(cause).trim();
+  return causeText && causeText !== base ? truncate(`${base} (${causeText})`) : truncate(base);
+}
+
 export class CloudSync {
   private cloud: CollectorCloudConfig;
   private lastSyncAtValue: number | null = null;
@@ -69,6 +95,8 @@ export class CloudSync {
     const storedSyncAt = Number.parseInt(options.store.getKv('cloud.lastSyncAt') ?? '', 10);
     this.lastSyncAtValue = Number.isFinite(storedSyncAt) && storedSyncAt > 0 ? storedSyncAt : null;
     this.lastErrorValue = options.store.getKv('cloud.lastError') || null;
+    // Recover automatically on boot if the previous run had never synced or left an unresolved error.
+    this.dirty = this.lastErrorValue !== null || this.lastSyncAtValue === null;
   }
 
   /** Re-reads the cloud section from disk; keeps the previous config on read errors. */
@@ -112,6 +140,13 @@ export class CloudSync {
     this.armInterval();
     if (this.debounceTimer) clearTimeout(this.debounceTimer);
     this.debounceTimer = null;
+    if (this.dirty && this.isEnabled() && this.cloud.autoSync) {
+      this.debounceTimer = setTimeout(() => {
+        this.debounceTimer = null;
+        void this.performSync(false);
+      }, STARTUP_RETRY_MS);
+      this.debounceTimer.unref?.();
+    }
   }
 
   stop(): void {
@@ -221,7 +256,7 @@ export class CloudSync {
       }
       return { ok: true, lastSyncAt: this.lastSyncAtValue, error: null, disabled: false };
     } catch (caught) {
-      const message = truncate(caught instanceof Error ? caught.message : String(caught));
+      const message = formatSyncError(caught);
       this.lastErrorValue = message;
       this.options.store.setKv('cloud.lastError', message);
       return { ok: false, lastSyncAt: this.lastSyncAtValue, error: message, disabled: false };
