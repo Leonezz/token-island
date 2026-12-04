@@ -1,5 +1,8 @@
 #!/usr/bin/env node
 
+// apps/collector/src/collector.ts
+import { promises as fsPromises } from "node:fs";
+
 // packages/core/src/types.ts
 var SOURCE_META = {
   claude: { label: "Claude Code", short: "Claude", color: "#D97757" },
@@ -1472,14 +1475,14 @@ var Store = class {
 };
 
 // apps/collector/src/scanner.ts
-import { existsSync as existsSync3, promises as fs2 } from "node:fs";
+import { existsSync as existsSync3, promises as fs3 } from "node:fs";
 import path9 from "node:path";
 
 // apps/collector/src/sources/index.ts
 import path8 from "node:path";
 
 // apps/collector/src/sources/antigravity.ts
-import { existsSync, promises as fs, realpathSync, statSync } from "node:fs";
+import { existsSync, promises as fs2, realpathSync, statSync } from "node:fs";
 import path4 from "node:path";
 import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
 
@@ -1531,6 +1534,7 @@ async function readLinesFromOffset(filePath, options) {
 }
 
 // apps/collector/src/sources/util.ts
+import fs from "node:fs";
 import path3 from "node:path";
 function isRecord2(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -1556,11 +1560,117 @@ function parseTimestamp(value) {
 function sumTokens(counts) {
   return nonNegativeInt(counts.inputTokens) + nonNegativeInt(counts.outputTokens) + nonNegativeInt(counts.cacheReadTokens) + nonNegativeInt(counts.cacheWriteTokens);
 }
+var MAX_PROJECT_CACHE_SIZE = 2048;
+var projectCache = /* @__PURE__ */ new Map();
+function parseGitRemoteSlug(remoteUrl) {
+  const trimmed = remoteUrl.trim();
+  if (trimmed.length === 0) return null;
+  let repoPath = "";
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      repoPath = parsed.pathname;
+    } catch {
+      return null;
+    }
+  } else {
+    const scpMatch = /^[^@\s/]+@[^:\s/]+:(.+)$/.exec(trimmed);
+    if (!scpMatch) return null;
+    repoPath = scpMatch[1] ?? "";
+  }
+  const cleaned = repoPath.replace(/^\/+/, "").replace(/\/+$/, "").replace(/\.git$/i, "");
+  if (cleaned.length === 0 || !cleaned.includes("/")) return null;
+  return cleaned.toLowerCase();
+}
+function extractRemoteUrlFromGitConfig(configText) {
+  let currentRemote = null;
+  let originUrl = null;
+  let firstRemoteUrl = null;
+  for (const rawLine of configText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.length === 0 || line.startsWith("#") || line.startsWith(";")) continue;
+    if (line.startsWith("[")) {
+      const remoteMatch = /^\[remote\s+"([^"]+)"\]/i.exec(line);
+      currentRemote = remoteMatch ? remoteMatch[1] ?? null : null;
+      continue;
+    }
+    if (currentRemote !== null) {
+      const urlMatch = /^url\s*=\s*(.+)$/i.exec(line);
+      if (urlMatch && urlMatch[1]) {
+        const url = urlMatch[1].trim();
+        if (currentRemote === "origin") {
+          originUrl = url;
+          break;
+        }
+        if (firstRemoteUrl === null) {
+          firstRemoteUrl = url;
+        }
+      }
+    }
+  }
+  return originUrl ?? firstRemoteUrl;
+}
+function findGitConfigPath(startDir) {
+  let dir = path3.resolve(startDir);
+  for (let depth = 0; depth < 16; depth += 1) {
+    const dotGit = path3.join(dir, ".git");
+    try {
+      const stat = fs.statSync(dotGit);
+      if (stat.isDirectory()) {
+        const cfg = path3.join(dotGit, "config");
+        if (fs.existsSync(cfg)) return cfg;
+      } else if (stat.isFile()) {
+        const pointer = fs.readFileSync(dotGit, "utf8");
+        const match = /^gitdir:\s*(.+)$/im.exec(pointer);
+        if (match && match[1]) {
+          const worktreeGitDir = path3.resolve(dir, match[1].trim());
+          const commonDirFile = path3.join(worktreeGitDir, "commondir");
+          if (fs.existsSync(commonDirFile)) {
+            const relCommon = fs.readFileSync(commonDirFile, "utf8").trim();
+            if (relCommon.length > 0) {
+              const commonCfg = path3.join(path3.resolve(worktreeGitDir, relCommon), "config");
+              if (fs.existsSync(commonCfg)) return commonCfg;
+            }
+          }
+          const localCfg = path3.join(worktreeGitDir, "config");
+          if (fs.existsSync(localCfg)) return localCfg;
+        }
+      }
+    } catch {
+    }
+    const parent = path3.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
 function projectFromCwd(cwd) {
   const trimmed = cwd.trim();
   if (trimmed.length === 0) return "unknown";
-  const base = path3.basename(trimmed);
-  return base.length > 0 && base !== "." ? base : "unknown";
+  const cached = projectCache.get(trimmed);
+  if (cached !== void 0) return cached;
+  let resolved = null;
+  if (path3.isAbsolute(trimmed)) {
+    const cfgPath = findGitConfigPath(trimmed);
+    if (cfgPath) {
+      try {
+        const remoteUrl = extractRemoteUrlFromGitConfig(fs.readFileSync(cfgPath, "utf8"));
+        if (remoteUrl) {
+          resolved = parseGitRemoteSlug(remoteUrl);
+        }
+      } catch {
+      }
+    }
+  }
+  if (!resolved) {
+    const base = path3.basename(trimmed);
+    resolved = base.length > 0 && base !== "." ? base : "unknown";
+  }
+  if (projectCache.size >= MAX_PROJECT_CACHE_SIZE) {
+    projectCache.clear();
+  }
+  projectCache.set(trimmed, resolved);
+  return resolved;
 }
 function buildUsageEvent(input, ctx) {
   const inputTokens = nonNegativeInt(input.counts.inputTokens);
@@ -2608,7 +2718,7 @@ async function discoverAntigravityFiles(roots) {
       if (!current) continue;
       let entries;
       try {
-        entries = await fs.readdir(current.dir, { withFileTypes: true });
+        entries = await fs2.readdir(current.dir, { withFileTypes: true });
       } catch {
         continue;
       }
@@ -2626,11 +2736,11 @@ async function discoverAntigravityFiles(roots) {
         const key = canonicalKey(fullPath);
         if (seenFiles.has(key)) continue;
         try {
-          const dbStat = await fs.stat(fullPath);
+          const dbStat = await fs2.stat(fullPath);
           let walSize = 0;
           let walMtime = 0;
           try {
-            const walStat = await fs.stat(`${fullPath}-wal`);
+            const walStat = await fs2.stat(`${fullPath}-wal`);
             if (walStat.isFile() && walStat.size > 0) {
               walSize = walStat.size;
               walMtime = Math.floor(walStat.mtimeMs);
@@ -2657,7 +2767,7 @@ async function discoverAntigravityFiles(roots) {
       if (!current) continue;
       let entries;
       try {
-        entries = await fs.readdir(current.dir, { withFileTypes: true });
+        entries = await fs2.readdir(current.dir, { withFileTypes: true });
       } catch {
         continue;
       }
@@ -2677,7 +2787,7 @@ async function discoverAntigravityFiles(roots) {
         const key = canonicalKey(fullPath);
         if (seenFiles.has(key)) continue;
         try {
-          const stat = await fs.stat(fullPath);
+          const stat = await fs2.stat(fullPath);
           seenFiles.add(key);
           transcriptFiles.push({
             path: fullPath,
@@ -3325,7 +3435,7 @@ async function discoverFiles(dir, match) {
     if (!current) continue;
     let entries;
     try {
-      entries = await fs2.readdir(current.dir, { withFileTypes: true });
+      entries = await fs3.readdir(current.dir, { withFileTypes: true });
     } catch {
       continue;
     }
@@ -3337,7 +3447,7 @@ async function discoverFiles(dir, match) {
       }
       if (!entry.isFile() || !match(entry.name)) continue;
       try {
-        const stat = await fs2.stat(fullPath);
+        const stat = await fs3.stat(fullPath);
         files.push({ path: fullPath, size: stat.size, mtimeMs: Math.floor(stat.mtimeMs) });
       } catch {
       }
@@ -4682,8 +4792,10 @@ async function handleRequest(ctx, request, response, port, cleanups) {
     if (method !== "GET") return methodNotAllowed(response, "GET");
     const now = nowFn();
     const stats = ctx.stats();
-    sendJson(response, 200, {
-      ok: true,
+    const liveness = ctx.health ? ctx.health() : { ok: true, error: null };
+    sendJson(response, liveness.ok ? 200 : 503, {
+      ok: liveness.ok,
+      ...liveness.error ? { error: liveness.error } : {},
       version: ctx.version,
       uptimeSec: Math.max(0, Math.floor((now - ctx.startedAt) / 1e3)),
       port,
@@ -4868,16 +4980,39 @@ function readVersion() {
     if (typeof parsed.version === "string" && parsed.version.length > 0) return parsed.version;
   } catch {
   }
-  return "0.4.0";
+  return "0.5.5";
 }
 var VERSION = readVersion();
 
 // apps/collector/src/sync.ts
 var MAX_ERROR_LENGTH2 = 300;
 var DEBOUNCE_MS = 6e4;
+var STARTUP_RETRY_MS = 5e3;
 var REQUEST_TIMEOUT_MS = 3e4;
 function truncate(message) {
   return message.length > MAX_ERROR_LENGTH2 ? `${message.slice(0, MAX_ERROR_LENGTH2)}\u2026` : message;
+}
+function formatSyncError(caught) {
+  if (!(caught instanceof Error)) return truncate(String(caught));
+  const base = caught.message || caught.name || "sync failed";
+  const cause = caught.cause;
+  if (!cause) return truncate(base);
+  if (cause instanceof Error) {
+    const code = typeof cause.code === "string" ? cause.code ?? "" : "";
+    const detail = cause.message || cause.name || "";
+    if (code && detail && !detail.includes(code)) {
+      return truncate(`${base} (${code}: ${detail})`);
+    }
+    if (detail && detail !== base) {
+      return truncate(`${base} (${detail})`);
+    }
+    if (code) {
+      return truncate(`${base} (${code})`);
+    }
+    return truncate(base);
+  }
+  const causeText = String(cause).trim();
+  return causeText && causeText !== base ? truncate(`${base} (${causeText})`) : truncate(base);
 }
 var CloudSync = class {
   constructor(options) {
@@ -4886,6 +5021,7 @@ var CloudSync = class {
     const storedSyncAt = Number.parseInt(options.store.getKv("cloud.lastSyncAt") ?? "", 10);
     this.lastSyncAtValue = Number.isFinite(storedSyncAt) && storedSyncAt > 0 ? storedSyncAt : null;
     this.lastErrorValue = options.store.getKv("cloud.lastError") || null;
+    this.dirty = this.lastErrorValue !== null || this.lastSyncAtValue === null;
   }
   options;
   cloud;
@@ -4933,6 +5069,13 @@ var CloudSync = class {
     this.armInterval();
     if (this.debounceTimer) clearTimeout(this.debounceTimer);
     this.debounceTimer = null;
+    if (this.dirty && this.isEnabled() && this.cloud.autoSync) {
+      this.debounceTimer = setTimeout(() => {
+        this.debounceTimer = null;
+        void this.performSync(false);
+      }, STARTUP_RETRY_MS);
+      this.debounceTimer.unref?.();
+    }
   }
   stop() {
     if (this.intervalTimer) clearInterval(this.intervalTimer);
@@ -5033,7 +5176,7 @@ var CloudSync = class {
       }
       return { ok: true, lastSyncAt: this.lastSyncAtValue, error: null, disabled: false };
     } catch (caught) {
-      const message = truncate(caught instanceof Error ? caught.message : String(caught));
+      const message = formatSyncError(caught);
       this.lastErrorValue = message;
       this.options.store.setKv("cloud.lastError", message);
       return { ok: false, lastSyncAt: this.lastSyncAtValue, error: message, disabled: false };
@@ -5240,9 +5383,19 @@ async function runDaemon(config, store, parentPid) {
   let shuttingDown = false;
   let scanTimer = null;
   let parentWatchTimer = null;
+  let watchdogTimer = null;
+  let watchdogError = null;
+  let activeScanId = 0;
+  let nextScanId = 0;
+  let observedScanId = 0;
+  let stuckScanTicks = 0;
+  let statProbeInFlight = false;
+  let statProbeStuckTicks = 0;
   const notifiedError = /* @__PURE__ */ new Map();
   const scanNow = async (source) => {
     if (scanner.isRunning) return;
+    nextScanId += 1;
+    activeScanId = nextScanId;
     try {
       const pass = await scanner.scanAll(source);
       if (pass.busy) return;
@@ -5258,6 +5411,8 @@ async function runDaemon(config, store, parentPid) {
     } catch (error) {
       if (shuttingDown) return;
       console.error(`[${clock()}] scan failed: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      activeScanId = 0;
     }
   };
   const context = {
@@ -5275,7 +5430,8 @@ async function runDaemon(config, store, parentPid) {
     scan: (source) => {
       void scanNow(source);
     },
-    sync: () => cloud.syncNow()
+    sync: () => cloud.syncNow(),
+    health: () => ({ ok: watchdogError === null, error: watchdogError })
   };
   const server = await createCollectorServer(context, { port: config.port });
   const shutdown = async (signal) => {
@@ -5284,11 +5440,12 @@ async function runDaemon(config, store, parentPid) {
     console.log(`[${clock()}] ${signal} received, shutting down`);
     if (scanTimer) clearInterval(scanTimer);
     if (parentWatchTimer) clearInterval(parentWatchTimer);
+    if (watchdogTimer) clearInterval(watchdogTimer);
     cloud.stop();
     try {
       await server.close();
       const deadline = Date.now() + 3e3;
-      while (scanner.isRunning && Date.now() < deadline) {
+      while (scanner.isRunning && Date.now() < deadline && watchdogError === null) {
         await new Promise((done) => setTimeout(done, 25));
       }
     } finally {
@@ -5296,19 +5453,55 @@ async function runDaemon(config, store, parentPid) {
     }
   };
   return await new Promise((resolve) => {
-    const onSignal = (signal) => {
-      void shutdown(signal).then(() => resolve(0));
+    const onSignal = (signal, exitCode = 0) => {
+      void shutdown(signal).then(() => resolve(exitCode));
     };
-    process.once("SIGINT", () => onSignal("SIGINT"));
-    process.once("SIGTERM", () => onSignal("SIGTERM"));
+    process.once("SIGINT", () => onSignal("SIGINT", 0));
+    process.once("SIGTERM", () => onSignal("SIGTERM", 0));
     if (parentPid && parentPid > 1) {
       parentWatchTimer = setInterval(() => {
         if (!isProcessAlive(parentPid)) {
-          onSignal("PARENT_EXIT");
+          onSignal("PARENT_EXIT", 0);
         }
       }, 2500);
       parentWatchTimer.unref?.();
     }
+    watchdogTimer = setInterval(() => {
+      if (shuttingDown) return;
+      if (scanner.isRunning && activeScanId !== 0) {
+        if (activeScanId === observedScanId) {
+          stuckScanTicks += 1;
+        } else {
+          observedScanId = activeScanId;
+          stuckScanTicks = 0;
+        }
+        if (stuckScanTicks >= 20) {
+          watchdogError = "scanner wedged for over 5 minutes";
+          console.error(`[${clock()}] watchdog: ${watchdogError}; exiting for restart`);
+          onSignal("WATCHDOG", 1);
+          return;
+        }
+      } else {
+        observedScanId = 0;
+        stuckScanTicks = 0;
+      }
+      if (statProbeInFlight) {
+        statProbeStuckTicks += 1;
+        if (statProbeStuckTicks >= 2) {
+          watchdogError = "libuv threadpool completion unresponsive";
+          console.error(`[${clock()}] watchdog: ${watchdogError}; exiting for restart`);
+          onSignal("WATCHDOG", 1);
+        }
+        return;
+      }
+      statProbeInFlight = true;
+      statProbeStuckTicks = 0;
+      fsPromises.stat(config.dbPath).catch(() => null).finally(() => {
+        statProbeInFlight = false;
+        statProbeStuckTicks = 0;
+      });
+    }, 15e3);
+    watchdogTimer.unref?.();
     console.log(
       `token-island collector ${VERSION} listening on http://127.0.0.1:${server.port} (db ${config.dbPath}, ${bootEvents} events, tz ${config.timezone})`
     );
@@ -5549,8 +5742,8 @@ async function main() {
 }
 try {
   const code = await main();
-  if (code !== 0) process.exitCode = code;
+  process.exit(code);
 } catch (error) {
   console.error(error instanceof Error ? error.message : String(error));
-  process.exitCode = 1;
+  process.exit(1);
 }
