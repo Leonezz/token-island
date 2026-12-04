@@ -25,6 +25,7 @@ enum LocalCollectorProbe: Equatable {
     case offline
     case ready
     case staleNoDashboard
+    case unhealthy
 }
 
 @MainActor
@@ -84,6 +85,9 @@ final class CollectorSupervisor: ObservableObject {
         activePort = port
         state = .starting(port: port)
         superviseTask = Task { [weak self] in
+            await Task.detached(priority: .utility) {
+                Self.reapOrphanedCollectorsSync(excluding: getpid())
+            }.value
             await self?.superviseLoop(port: port)
         }
     }
@@ -134,6 +138,12 @@ final class CollectorSupervisor: ObservableObject {
 
             case .staleNoDashboard:
                 Logger.info("replacing stale collector without dashboard route on 127.0.0.1:\(port)")
+                state = .starting(port: port)
+                terminateManagedProcess()
+                await Self.evictStaleCollector(port: port)
+
+            case .unhealthy:
+                Logger.info("replacing unhealthy wedged collector on 127.0.0.1:\(port)")
                 state = .starting(port: port)
                 terminateManagedProcess()
                 await Self.evictStaleCollector(port: port)
@@ -298,14 +308,17 @@ final class CollectorSupervisor: ObservableObject {
         healthReq.cachePolicy = .reloadIgnoringLocalCacheData
         do {
             let (data, response) = try await URLSession.shared.data(for: healthReq)
-            guard let http = response as? HTTPURLResponse,
-                  (200..<300).contains(http.statusCode) else {
+            guard let http = response as? HTTPURLResponse else {
                 return .offline
             }
-            // Verify this is genuinely a Token Island collector before inspecting or evicting it.
-            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  (json["ok"] as? Bool) == true,
-                  json["dbPath"] != nil || json["uptimeSec"] != nil else {
+            let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            let isTokenIsland = json?["dbPath"] != nil || json?["uptimeSec"] != nil
+            if isTokenIsland {
+                let okFlag = (json?["ok"] as? Bool) ?? false
+                if !(200..<300).contains(http.statusCode) || !okFlag {
+                    return .unhealthy
+                }
+            } else {
                 return .offline
             }
         } catch {
@@ -362,6 +375,8 @@ final class CollectorSupervisor: ObservableObject {
         }
 
         let selfPID = getpid()
+        reapOrphanedCollectorsSync(excluding: selfPID)
+
         let initialPIDs = listeningPIDs(onPort: port).filter { $0 > 1 && $0 != selfPID }
         guard !initialPIDs.isEmpty else { return }
 
@@ -374,6 +389,7 @@ final class CollectorSupervisor: ObservableObject {
             usleep(150_000)
             let remaining = listeningPIDs(onPort: port).filter { $0 > 1 && $0 != selfPID }
             if remaining.isEmpty {
+                reapOrphanedCollectorsSync(excluding: selfPID)
                 return
             }
         }
@@ -386,6 +402,52 @@ final class CollectorSupervisor: ObservableObject {
         if !stubborn.isEmpty {
             usleep(200_000)
         }
+        reapOrphanedCollectorsSync(excluding: selfPID)
+    }
+
+    /// Reaps orphaned `collector.mjs` processes whose `--parent-pid` no longer exists
+    /// (for instance when wedged libuv requests kept Node alive after closing its port).
+    nonisolated static func reapOrphanedCollectorsSync(excluding selfPID: pid_t) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/ps")
+        proc.arguments = ["-axo", "pid=,command="]
+        let out = Pipe()
+        proc.standardOutput = out
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            guard let text = String(data: data, encoding: .utf8) else { return }
+            for rawLine in text.split(whereSeparator: \.isNewline) {
+                let line = rawLine.trimmingCharacters(in: .whitespaces)
+                guard line.contains("collector.mjs"), line.contains("--parent-pid") else { continue }
+                let parts = line.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+                guard parts.count == 2, let pid = Int32(parts[0]), pid > 1, pid != selfPID else { continue }
+                let cmd = String(parts[1])
+                guard let parentPID = extractParentPID(from: cmd), parentPID > 1 else { continue }
+                if Darwin.kill(parentPID, 0) != 0 && errno == ESRCH {
+                    Logger.info("reaping orphaned collector pid=\(pid) (dead parent=\(parentPID))")
+                    _ = Darwin.kill(pid, SIGKILL)
+                }
+            }
+        } catch {
+            // Best-effort cleanup.
+        }
+    }
+
+    nonisolated private static func extractParentPID(from command: String) -> pid_t? {
+        let tokens = command.split(whereSeparator: \.isWhitespace)
+        for (idx, token) in tokens.enumerated() {
+            if token == "--parent-pid", idx + 1 < tokens.count {
+                return Int32(tokens[idx + 1])
+            }
+            if token.hasPrefix("--parent-pid=") {
+                let val = token.dropFirst("--parent-pid=".count)
+                return Int32(val)
+            }
+        }
+        return nil
     }
 
     nonisolated private static func listeningPIDs(onPort port: Int) -> [pid_t] {
@@ -397,8 +459,8 @@ final class CollectorSupervisor: ObservableObject {
         proc.standardError = FileHandle.nullDevice
         do {
             try proc.run()
-            proc.waitUntilExit()
             let data = out.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
             guard let text = String(data: data, encoding: .utf8) else { return [] }
             return text
                 .split(whereSeparator: \.isNewline)
@@ -449,16 +511,34 @@ final class CollectorSupervisor: ObservableObject {
         return nil
     }
 
+    private struct SemVer: Comparable {
+        let major: Int
+        let minor: Int
+        let patch: Int
+
+        static func < (lhs: SemVer, rhs: SemVer) -> Bool {
+            if lhs.major != rhs.major { return lhs.major < rhs.major }
+            if lhs.minor != rhs.minor { return lhs.minor < rhs.minor }
+            return lhs.patch < rhs.patch
+        }
+
+        var meetsMinimum: Bool {
+            major > 22 || (major == 22 && minor >= 5)
+        }
+    }
+
     nonisolated static func discoverNodeBinary() -> String? {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser.path
-        var candidates: [String] = []
 
         if let explicit = ProcessInfo.processInfo.environment["TOKEN_ISLAND_NODE"], !explicit.isEmpty {
-            candidates.append(NSString(string: explicit).expandingTildeInPath)
+            let expanded = NSString(string: explicit).expandingTildeInPath
+            if fm.isExecutableFile(atPath: expanded), let ver = nodeVersion(at: expanded), ver.meetsMinimum {
+                return expanded
+            }
         }
 
-        candidates.append(contentsOf: [
+        var candidates: [String] = [
             "/opt/homebrew/bin/node",
             "/usr/local/bin/node",
             "\(home)/.volta/bin/node",
@@ -466,7 +546,7 @@ final class CollectorSupervisor: ObservableObject {
             "\(home)/.fnm/aliases/default/bin/node",
             "\(home)/Library/Application Support/fnm/aliases/default/bin/node",
             "\(home)/.asdf/shims/node",
-        ])
+        ]
 
         // Glob versioned installs (nvm & mise), highest version first
         for versionsRoot in [
@@ -485,19 +565,27 @@ final class CollectorSupervisor: ObservableObject {
 
         candidates.append("/usr/bin/node")
 
-        var seen = Set<String>()
+        var seenCanonical = Set<String>()
+        var best: (path: String, version: SemVer)?
+
         for path in candidates {
-            guard !seen.contains(path) else { continue }
-            seen.insert(path)
             guard fm.isExecutableFile(atPath: path) else { continue }
-            if verifyNodeVersion(at: path) {
-                return path
+            let canonical = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+            guard !seenCanonical.contains(canonical) else { continue }
+            seenCanonical.insert(canonical)
+            guard let ver = nodeVersion(at: path), ver.meetsMinimum else { continue }
+            if let currentBest = best {
+                if ver > currentBest.version {
+                    best = (path, ver)
+                }
+            } else {
+                best = (path, ver)
             }
         }
-        return nil
+        return best?.path
     }
 
-    nonisolated private static func verifyNodeVersion(at path: String) -> Bool {
+    nonisolated private static func nodeVersion(at path: String) -> SemVer? {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: path)
         proc.arguments = ["-p", "process.versions.node"]
@@ -506,16 +594,17 @@ final class CollectorSupervisor: ObservableObject {
         proc.standardError = FileHandle.nullDevice
         do {
             try proc.run()
-            proc.waitUntilExit()
-            guard proc.terminationStatus == 0 else { return false }
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            guard proc.terminationStatus == 0 else { return nil }
             guard let text = String(data: data, encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+                .trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
             let parts = text.split(separator: ".").compactMap { Int($0) }
-            guard parts.count >= 2 else { return false }
-            return parts[0] > 22 || (parts[0] == 22 && parts[1] >= 5)
+            guard parts.count >= 2 else { return nil }
+            let patch = parts.count >= 3 ? parts[2] : 0
+            return SemVer(major: parts[0], minor: parts[1], patch: patch)
         } catch {
-            return false
+            return nil
         }
     }
 }

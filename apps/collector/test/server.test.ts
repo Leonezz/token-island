@@ -286,3 +286,22 @@ test('http: demo mode serves deterministic demo data on a random port', async ()
     await server.close();
   }
 });
+
+test('http: /api/health returns 503 when watchdog reports unhealthy', async () => {
+  const events = fixtureEvents();
+  const server = await createCollectorServer(
+    buildContext(events, {
+      health: () => ({ ok: false, error: 'libuv threadpool completion unresponsive' }),
+    }),
+    { port: 0 },
+  );
+  try {
+    const res = await fetch(`http://127.0.0.1:${server.port}/api/health`);
+    assert.equal(res.status, 503);
+    const body = (await res.json()) as { ok: boolean; error?: string };
+    assert.equal(body.ok, false);
+    assert.equal(body.error, 'libuv threadpool completion unresponsive');
+  } finally {
+    await server.close();
+  }
+});
