@@ -1,10 +1,12 @@
 /**
  * Claude Code parser — `~/.claude/projects/**\/*.jsonl`.
  *
- * Only `{"type":"assistant"}` lines carry usage.  The same `message.id` is
- * logged roughly twice (identical usage), so the parser dedupes per file and
- * the SQLite primary key makes it idempotent across scans.  Files can exceed
- * 300 MB and are streamed from a persisted byte offset.
+ * Only `{"type":"assistant"}` lines carry usage.  Claude Code logs multiple
+ * assistant lines with the same `message.id` as content blocks (`thinking`,
+ * `text`, `tool_use`) stream out: early lines carry partial `output_tokens`
+ * while the final line carries complete `output_tokens` and `thinking_tokens`.
+ * The parser merges lines sharing a `message.id` using per-counter maxima, and
+ * `Store.insertEvents` upgrades in-flight rows monotonically across scans.
  */
 
 import path from 'node:path';
@@ -88,10 +90,48 @@ export function parseClaudeLine(
   );
 }
 
+function mergeClaudeEvents(existing: UsageEvent, incoming: UsageEvent, ctx: SourceContext): UsageEvent {
+  const inputTokens = Math.max(existing.inputTokens, incoming.inputTokens);
+  const outputTokens = Math.max(existing.outputTokens, incoming.outputTokens);
+  const cacheReadTokens = Math.max(existing.cacheReadTokens, incoming.cacheReadTokens);
+  const cacheWriteTokens = Math.max(existing.cacheWriteTokens, incoming.cacheWriteTokens);
+  const reasoningTokens = Math.min(outputTokens, Math.max(existing.reasoningTokens, incoming.reasoningTokens));
+  if (
+    inputTokens === existing.inputTokens &&
+    outputTokens === existing.outputTokens &&
+    cacheReadTokens === existing.cacheReadTokens &&
+    cacheWriteTokens === existing.cacheWriteTokens &&
+    reasoningTokens === existing.reasoningTokens
+  ) {
+    return existing;
+  }
+  return buildUsageEvent(
+    {
+      id: existing.id,
+      source: 'claude',
+      sessionId: existing.sessionId,
+      messageId: existing.messageId || incoming.messageId,
+      ts: existing.ts,
+      model: incoming.model || existing.model,
+      provider: existing.provider || incoming.provider,
+      agent: existing.agent,
+      cwd: existing.cwd || incoming.cwd,
+      counts: {
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        cacheWriteTokens,
+        reasoningTokens,
+      },
+    },
+    ctx,
+  );
+}
+
 export async function scanClaudeFile(input: FileScanInput): Promise<FileScanResult> {
   const { file, ctx } = input;
   const events: UsageEvent[] = [];
-  const seen = new Set<string>();
+  const indexById = new Map<string, number>();
   const read = await readLinesFromOffset(file.path, {
     start: startOffsetFor(file, input.prior),
     maxBytes: input.maxBytes,
@@ -100,8 +140,13 @@ export async function scanClaudeFile(input: FileScanInput): Promise<FileScanResu
       if (!looksLikeAssistantLine(line)) return;
       const event = parseClaudeLine(line, file.path, nextOffset, ctx);
       if (!event) return;
-      if (seen.has(event.id)) return;
-      seen.add(event.id);
+      const existingIdx = indexById.get(event.id);
+      if (existingIdx !== undefined) {
+        const prev = events[existingIdx];
+        if (prev) events[existingIdx] = mergeClaudeEvents(prev, event, ctx);
+        return;
+      }
+      indexById.set(event.id, events.length);
       events.push(event);
     },
   });

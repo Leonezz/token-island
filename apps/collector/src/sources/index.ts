@@ -9,13 +9,15 @@ import {
   scanAntigravityTranscriptFile,
 } from './antigravity.js';
 import { claudeSource } from './claude.js';
-import { codexSource } from './codex.js';
+import { codexSource, discoverCodexFiles, isCompressedCodexFile } from './codex.js';
 import { dshSource } from './dsh.js';
 import { scanOpencodeDatabase } from './opencode.js';
 import type { CollectorSourceId, DatabaseParser, JsonlSourceSpec } from './types.js';
 
 export {
   discoverAntigravityFiles,
+  discoverCodexFiles,
+  isCompressedCodexFile,
   resolveAntigravityRoots,
   scanAntigravityDbFile,
   scanAntigravityTranscriptFile,

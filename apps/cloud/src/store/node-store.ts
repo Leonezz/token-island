@@ -369,6 +369,22 @@ export class NodeStore implements CloudStore {
     return now;
   }
 
+  async getUserTimezone(username: string): Promise<string | null> {
+    const row = this.db
+      .prepare('SELECT value FROM meta WHERE key = ?')
+      .get(`tz:${username}`) as { value?: unknown } | undefined;
+    return typeof row?.value === 'string' && row.value.length > 0 ? row.value : null;
+  }
+
+  async setUserTimezone(username: string, timezone: string, now: number): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO meta (key, value, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      )
+      .run(`tz:${username}`, timezone, now);
+  }
+
   // -- days (per-device slice -> additive user rollup) ----------------------
 
   async upsertDays(

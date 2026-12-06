@@ -377,7 +377,9 @@ final class CollectorSupervisor: ObservableObject {
         let selfPID = getpid()
         reapOrphanedCollectorsSync(excluding: selfPID)
 
-        let initialPIDs = listeningPIDs(onPort: port).filter { $0 > 1 && $0 != selfPID }
+        var targetPIDs = Set(listeningPIDs(onPort: port))
+        targetPIDs.formUnion(collectorPIDs(forPort: port))
+        let initialPIDs = targetPIDs.filter { $0 > 1 && $0 != selfPID }
         guard !initialPIDs.isEmpty else { return }
 
         for pid in initialPIDs {
@@ -387,14 +389,18 @@ final class CollectorSupervisor: ObservableObject {
 
         for _ in 0..<12 {
             usleep(150_000)
-            let remaining = listeningPIDs(onPort: port).filter { $0 > 1 && $0 != selfPID }
+            let remaining = Set(listeningPIDs(onPort: port))
+                .union(collectorPIDs(forPort: port))
+                .filter { $0 > 1 && $0 != selfPID }
             if remaining.isEmpty {
                 reapOrphanedCollectorsSync(excluding: selfPID)
                 return
             }
         }
 
-        let stubborn = listeningPIDs(onPort: port).filter { $0 > 1 && $0 != selfPID }
+        let stubborn = Set(listeningPIDs(onPort: port))
+            .union(collectorPIDs(forPort: port))
+            .filter { $0 > 1 && $0 != selfPID }
         for pid in stubborn {
             Logger.info("sending SIGKILL to wedged collector pid=\(pid) on port \(port)")
             _ = Darwin.kill(pid, SIGKILL)
@@ -433,6 +439,47 @@ final class CollectorSupervisor: ObservableObject {
             }
         } catch {
             // Best-effort cleanup.
+        }
+    }
+
+    nonisolated private static func collectorPIDs(forPort port: Int) -> [pid_t] {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/ps")
+        proc.arguments = ["-axo", "pid=,command="]
+        let out = Pipe()
+        proc.standardOutput = out
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            guard let text = String(data: data, encoding: .utf8) else { return [] }
+            let portStr = String(port)
+            var pids: [pid_t] = []
+            for rawLine in text.split(whereSeparator: \.isNewline) {
+                let line = rawLine.trimmingCharacters(in: .whitespaces)
+                guard line.contains("collector.mjs") else { continue }
+                let parts = line.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+                guard parts.count == 2, let pid = Int32(parts[0]), pid > 1 else { continue }
+                let tokens = parts[1].split(whereSeparator: \.isWhitespace)
+                var matchesPort = false
+                for (idx, token) in tokens.enumerated() {
+                    if token == "--port", idx + 1 < tokens.count, tokens[idx + 1] == portStr {
+                        matchesPort = true
+                        break
+                    }
+                    if token == "--port=\(portStr)" {
+                        matchesPort = true
+                        break
+                    }
+                }
+                if matchesPort {
+                    pids.append(pid)
+                }
+            }
+            return pids
+        } catch {
+            return []
         }
     }
 

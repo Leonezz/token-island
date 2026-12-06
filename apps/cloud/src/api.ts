@@ -288,14 +288,30 @@ function mapValidationError(error: CloudValidationError): HttpError {
 // Auth & Visibility helpers
 // ---------------------------------------------------------------------------
 
+function sanitizeTimezone(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > 64) return null;
+  try {
+    new Intl.DateTimeFormat('en-CA', { timeZone: trimmed });
+    return trimmed;
+  } catch {
+    return null;
+  }
+}
+
 async function loadUserAndStats(
   env: AppEnv,
   username: string,
-): Promise<{ user: UserRecord; stats: UserStats } | null> {
+): Promise<{ user: UserRecord; stats: UserStats; timezone?: string } | null> {
   const user = await env.store.getUser(username);
   if (!user) return null;
-  const days = await env.store.listDays(username);
-  return { user, stats: computeUserStats(user, days, { now: nowOf(env) }) };
+  const [days, storedTz] = await Promise.all([
+    env.store.listDays(username),
+    env.store.getUserTimezone ? env.store.getUserTimezone(username) : Promise.resolve(null),
+  ]);
+  const timezone = storedTz ?? undefined;
+  return { user, stats: computeUserStats(user, days, { now: nowOf(env), timezone }), timezone };
 }
 
 async function optionalPrincipal(request: Request, env: AppEnv): Promise<AuthenticatedPrincipal | null> {
@@ -744,6 +760,11 @@ async function handleIngest(request: Request, env: AppEnv): Promise<Response> {
     deviceName: sanitizeDeviceName(body.deviceName, device?.deviceName ?? 'Mac'),
     platform: sanitizePlatform(body.platform),
   });
+  const meta = asRecord(body.meta);
+  const ingestedTimezone = sanitizeTimezone(meta.timezone);
+  if (ingestedTimezone && env.store.setUserTimezone) {
+    await env.store.setUserTimezone(user.username, ingestedTimezone, now);
+  }
   await env.store.touchLastSync(user.username, now, device?.deviceId ?? null);
 
   const dates = days.map((day) => day.date).sort();
@@ -761,11 +782,12 @@ async function handleIngest(request: Request, env: AppEnv): Promise<Response> {
 
 async function handleMe(request: Request, env: AppEnv): Promise<Response> {
   const { user, device } = await requirePrincipal(request, env);
-  const [days, devices] = await Promise.all([
+  const [days, devices, storedTz] = await Promise.all([
     env.store.listDays(user.username),
     env.store.listDevices(user.username),
+    env.store.getUserTimezone ? env.store.getUserTimezone(user.username) : Promise.resolve(null),
   ]);
-  const stats = computeUserStats(user, days, { now: nowOf(env) });
+  const stats = computeUserStats(user, days, { now: nowOf(env), timezone: storedTz ?? undefined });
   return jsonResponse(200, {
     userId: user.userId,
     username: stats.username,
@@ -794,10 +816,15 @@ async function handleMe(request: Request, env: AppEnv): Promise<Response> {
 
 async function handleMeSummary(request: Request, env: AppEnv): Promise<Response> {
   const { user } = await requirePrincipal(request, env);
-  const days = await env.store.listDays(user.username);
-  const stats = computeUserStats(user, days, { now: nowOf(env) });
+  const [days, storedTz] = await Promise.all([
+    env.store.listDays(user.username),
+    env.store.getUserTimezone ? env.store.getUserTimezone(user.username) : Promise.resolve(null),
+  ]);
+  const timezone = storedTz ?? undefined;
+  const now = nowOf(env);
+  const stats = computeUserStats(user, days, { now, timezone });
   return jsonResponse(200, {
-    ...publicStatsJson(stats, { now: nowOf(env) }),
+    ...publicStatsJson(stats, { now, timezone }),
     visibility: user.visibility,
     githubConnected: user.githubId !== null,
   });
@@ -850,7 +877,7 @@ async function handlePublicStats(request: Request, env: AppEnv, rawUsername: str
   if (!loaded || !(await canReadUserAsset(request, env, loaded.user, 'json'))) {
     throw new HttpError(404, 'not_found', `no user named "${username}"`);
   }
-  return jsonResponse(200, publicStatsJson(loaded.stats, { now: nowOf(env) }));
+  return jsonResponse(200, publicStatsJson(loaded.stats, { now: nowOf(env), timezone: loaded.timezone }));
 }
 
 // ---------------------------------------------------------------------------
@@ -907,12 +934,20 @@ async function handleUserGet(
     const startedAt = env.startedAt ?? now;
     const serverUptimeSec = Math.max(0, Math.round((now - startedAt) / 1000));
     return htmlResponse(
-      renderDashboardPage({ stats: loaded.stats, theme, baseUrl: base, now, serverUptimeSec }),
+      renderDashboardPage({
+        stats: loaded.stats,
+        theme,
+        baseUrl: base,
+        now,
+        timezone: loaded.timezone,
+        serverUptimeSec,
+      }),
     );
   }
 
   const svgAllowed = loaded ? await canReadUserAsset(request, env, loaded.user, 'svg') : false;
   const stats = loaded && svgAllowed ? loaded.stats : null;
+  const userTimezone = loaded?.timezone;
   const cacheHeader =
     loaded && loaded.user.visibility !== 'public' ? 'private, no-store' : SVG_CACHE;
 
@@ -924,6 +959,7 @@ async function handleUserGet(
       days: parseIntParam(params.get('days'), 30, 1, 365),
       style: params.get('style') === 'flat-square' ? 'flat-square' : 'flat',
       now,
+      timezone: userTimezone,
       idPrefix: 'ti-badge',
     };
     if (!stats) return svgResponse(request, 404, renderUnknownBadge(badgeOptions), SVG_CACHE_UNKNOWN);
@@ -940,12 +976,18 @@ async function handleUserGet(
       idPrefix: 'ti-chart',
     };
     if (!stats) return svgResponse(request, 404, renderUnknownChart(chartOptions), SVG_CACHE_UNKNOWN);
-    const series = chartSeries(stats, chartOptions.days, { now });
+    const series = chartSeries(stats, chartOptions.days, { now, timezone: userTimezone });
     return svgResponse(request, 200, renderChart(series, chartOptions), cacheHeader);
   }
 
   if (asset === 'card.svg') {
-    const cardOptions = { theme, width: params.get('width') ?? undefined, now, idPrefix: 'ti-card' };
+    const cardOptions = {
+      theme,
+      width: params.get('width') ?? undefined,
+      now,
+      timezone: userTimezone,
+      idPrefix: 'ti-card',
+    };
     if (!stats) return svgResponse(request, 404, renderUnknownCard(cardOptions), SVG_CACHE_UNKNOWN);
     return svgResponse(request, 200, renderCard(stats, cardOptions), cacheHeader);
   }

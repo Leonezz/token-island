@@ -429,3 +429,57 @@ test('antigravity: default config discovers antigravity, antigravity-cli and ant
     cleanupDir(homeDir);
   }
 });
+
+test('antigravity: preserves every LLM request inside a multi-step execution sharing executionId', () => {
+  const dir = tempDir('ti-agy-multistep-');
+  try {
+    const dbPath = path.join(dir, 'sess-multistep.db');
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+      CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
+    `);
+
+    const sharedExecId = 'exec-shared-turn-01';
+    const baseTs = Date.parse('2026-12-06T16:34:38.000Z');
+    const stepConfigs = [
+      { genIdx: 0, stepIndices: [1, 2, 3], respId: 'resp_call_1', inp: 17_363, out: 506, cr: 0 },
+      { genIdx: 1, stepIndices: [4, 5, 6], respId: 'resp_call_2', inp: 2_617, out: 341, cr: 17_364 },
+      { genIdx: 2, stepIndices: [7, 8, 9], respId: 'resp_call_3', inp: 30_912, out: 356, cr: 19_982 },
+    ];
+
+    for (const item of stepConfigs) {
+      const tsMs = baseTs + item.genIdx * 5_000;
+      const usage: UsageFixtureInput = {
+        inputTokens: item.inp,
+        totalOutputTokens: item.out,
+        cacheReadTokens: item.cr,
+        messageId: item.respId,
+        responseId: item.respId,
+        providerAssignedMessageId: item.respId,
+      };
+      db.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(
+        item.stepIndices[0]!,
+        pbStepMetadata({ tsMs, usage, model: 'gemini-4-carbon' }),
+      );
+      db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(
+        item.genIdx,
+        pbGenMetadata({
+          responseModel: 'gemini-4-carbon',
+          usage,
+          tsMs,
+          stepIndices: item.stepIndices,
+          executionId: sharedExecId,
+        }),
+      );
+    }
+    db.close();
+
+    const result = scanAntigravityDbFile(dbPath, 'sess-multistep', makeContext('UTC'));
+    assert.equal(result.events.length, 3, 'all 3 tool-loop LLM calls sharing executionId are preserved');
+    const total = result.events.reduce((sum, event) => sum + event.totalTokens, 0);
+    assert.equal(total, (17_363 + 506) + (2_617 + 341 + 17_364) + (30_912 + 356 + 19_982));
+  } finally {
+    cleanupDir(dir);
+  }
+});

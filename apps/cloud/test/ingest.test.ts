@@ -273,3 +273,39 @@ test('unsupported methods and unknown API routes return JSON errors', async () =
   const badPost = await postJson(server.baseUrl, '/api/v1/nope', {});
   assert.equal(badPost.status, 404);
 });
+
+test('ingest persists meta.timezone so cross-midnight UTC+8 today stats match user local date', async () => {
+  // 2026-12-06T16:45:00Z === 2026-12-07T00:45:00+08:00 (Asia/Singapore)
+  const crossMidnightUtcMs = Date.parse('2026-12-06T16:45:00.000Z');
+  const tzServer = await startTestServer({ now: () => crossMidnightUtcMs });
+  try {
+    const user = await registerUser(tzServer.baseUrl, 'tz-user');
+    const headers = bearer(user.apiKey);
+    const ingestRes = await postJson(
+      tzServer.baseUrl,
+      '/api/v1/ingest',
+      {
+        days: [
+          sampleDay('2026-12-06', { inputTokens: 1_000, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, messages: 2 }),
+          sampleDay('2026-12-07', { inputTokens: 5_000, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, messages: 4 }),
+        ],
+        meta: { timezone: 'Asia/Singapore' },
+      },
+      headers,
+    );
+    assert.equal(ingestRes.status, 200);
+
+    const pub = await request(tzServer.baseUrl, '/api/v1/u/tz-user');
+    assert.equal(pub.status, 200);
+    assert.equal(pub.json.today.date, '2026-12-07');
+    assert.equal(pub.json.today.totalTokens, 5_000);
+    assert.equal(pub.json.streak.current, 2);
+
+    const meSummary = await request(tzServer.baseUrl, '/api/v1/me/summary', { headers });
+    assert.equal(meSummary.status, 200);
+    assert.equal(meSummary.json.today.date, '2026-12-07');
+    assert.equal(meSummary.json.today.totalTokens, 5_000);
+  } finally {
+    await tzServer.cleanup();
+  }
+});

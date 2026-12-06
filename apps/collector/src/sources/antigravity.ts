@@ -595,6 +595,7 @@ function parseTrajectoryBlob(blob: Uint8Array): { timestamp: number | null; cwd:
 
 interface MergedAntigravityEvent {
   identities: string[];
+  strongIdentities: string[];
   fallbackKey: string;
   messageId: string;
   messageIdRank: number;
@@ -648,6 +649,13 @@ function resolveCandidateModel(
   return idModel ?? rowModel ?? fallbackModel ?? DEFAULT_MODEL;
 }
 
+function canMergeCandidates(a: MergedAntigravityEvent, b: MergedAntigravityEvent): boolean {
+  if (a.strongIdentities.length > 0 && b.strongIdentities.length > 0) {
+    return a.strongIdentities.some((id) => b.strongIdentities.includes(id));
+  }
+  return true;
+}
+
 function mergeCandidateInto(target: MergedAntigravityEvent, incoming: MergedAntigravityEvent): void {
   target.inputTokens = Math.max(target.inputTokens, incoming.inputTokens);
   target.outputTokens = Math.max(target.outputTokens, incoming.outputTokens);
@@ -676,6 +684,9 @@ function mergeCandidateInto(target: MergedAntigravityEvent, incoming: MergedAnti
   }
   for (const id of incoming.identities) {
     if (!target.identities.includes(id)) target.identities.push(id);
+  }
+  for (const id of incoming.strongIdentities) {
+    if (!target.strongIdentities.includes(id)) target.strongIdentities.push(id);
   }
 }
 
@@ -810,7 +821,6 @@ export function scanAntigravityDbFile(
           ? meta.stepIndices.map((s) => `step:${sessionId}:${s}`)
           : [`gen:${sessionId}:${idx}`];
       const keys = [...stepKeys];
-      if (meta.executionId) keys.push(`exec:${meta.executionId}`);
       if (meta.usage) keys.push(...usageIdentityKeys(meta.usage));
       for (const retry of meta.retryUsages) keys.push(...usageIdentityKeys(retry));
       rememberTs(keys, meta.timestamp, 3);
@@ -877,6 +887,7 @@ export function scanAntigravityDbFile(
 
       candidates.push({
         identities,
+        strongIdentities: ownKeys,
         fallbackKey: opts.fallbackKey,
         messageId: msg.id,
         messageIdRank: msg.rank,
@@ -931,11 +942,13 @@ export function scanAntigravityDbFile(
         meta.stepIndices
           .map((s) => executorStepModels.get(s))
           .find((m): m is string => Boolean(m)) ?? runningGenModel;
+      // Note: `meta.executionId` spans an entire multi-step user turn (often
+      // dozens of tool-calling LLM requests), so it must never be used as a
+      // per-request identity or fallback key.
       const genIdentities =
         meta.stepIndices.length > 0
           ? meta.stepIndices.map((s) => `step:${sessionId}:${s}`)
           : [`gen:${sessionId}:${idx}`];
-      if (meta.executionId) genIdentities.unshift(`exec:${meta.executionId}`);
       const primaryFallbackKey =
         meta.stepIndices[0] !== undefined ? `step:${meta.stepIndices[0]}` : `gen:${idx}`;
 
@@ -947,7 +960,7 @@ export function scanAntigravityDbFile(
           providerId: null,
           directTs: meta.timestamp,
           fallbackIdentities: genIdentities,
-          fallbackKey: meta.executionId ? `exec:${meta.executionId}` : primaryFallbackKey,
+          fallbackKey: primaryFallbackKey,
         });
       }
       meta.retryUsages.forEach((retry, retryIdx) => {
@@ -963,14 +976,20 @@ export function scanAntigravityDbFile(
       });
     }
 
-    // Deduplicate overlapping step + gen_metadata records by shared identity keys.
+    // Deduplicate overlapping step + gen_metadata records by shared identity keys,
+    // never merging two distinct provider API responses (`strongIdentities` mismatch).
     const slots: Array<MergedAntigravityEvent | null> = [];
     const keyToSlot = new Map<string, number>();
     for (const item of candidates) {
       const matched = new Set<number>();
       for (const id of item.identities) {
         const existing = keyToSlot.get(id);
-        if (existing !== undefined) matched.add(existing);
+        if (existing !== undefined) {
+          const slot = slots[existing];
+          if (slot && canMergeCandidates(slot, item)) {
+            matched.add(existing);
+          }
+        }
       }
       if (matched.size === 0) {
         const slotIdx = slots.length;
@@ -984,7 +1003,7 @@ export function scanAntigravityDbFile(
       for (let i = 1; i < ordered.length; i += 1) {
         const dupIdx = ordered[i]!;
         const dup = slots[dupIdx];
-        if (dup) {
+        if (dup && canMergeCandidates(target, dup)) {
           mergeCandidateInto(target, dup);
           slots[dupIdx] = null;
         }

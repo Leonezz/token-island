@@ -50,6 +50,7 @@ export interface SourceStat {
 export interface UserStats {
   username: string;
   displayName: string;
+  timezone?: string;
   createdAt: number;
   lastSyncAt: number | null;
   firstDate: string | null;
@@ -212,6 +213,7 @@ export function computeUserStats(user: UserRecord, days: StoredDay[], options: S
   return {
     username: user.username,
     displayName: user.displayName || user.username,
+    timezone,
     createdAt: user.createdAt,
     lastSyncAt: user.lastSyncAt,
     firstDate: days[0]?.date ?? null,
@@ -238,7 +240,7 @@ export function computeUserStats(user: UserRecord, days: StoredDay[], options: S
 
 /** Zero-filled rolling window ending today (inclusive). */
 export function dailyWindow(stats: UserStats, days: number, options: StatsOptions = {}): CloudDay[] {
-  const timezone = resolveTimezone(options.timezone);
+  const timezone = resolveTimezone(options.timezone ?? stats.timezone);
   const now = options.now ?? Date.now();
   const count = Math.max(1, Math.min(400, Math.trunc(days)));
   const today = dateKey(now, timezone);

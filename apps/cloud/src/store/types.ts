@@ -126,6 +126,8 @@ export interface CloudStore {
   revokeDevice(username: string, deviceId: string, now: number): Promise<boolean>;
   /** Marks `users.last_sync_at` (and optional `devices.last_sync_at`); returns timestamp. */
   touchLastSync(username: string, now: number, deviceId?: string | null): Promise<number>;
+  getUserTimezone?(username: string): Promise<string | null>;
+  setUserTimezone?(username: string, timezone: string, now: number): Promise<void>;
   /** Per-device upsert into `device_days` followed by additive rollup into `days`. */
   upsertDays(
     username: string,

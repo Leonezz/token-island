@@ -1,18 +1,22 @@
 /**
- * OpenAI Codex parser — `~/.codex/sessions/**\/rollout-*.jsonl`.
+ * OpenAI Codex parser — `~/.codex/sessions/**\/rollout-*.jsonl(.zst)` and
+ * `~/.codex/archived_sessions/**\/rollout-*.jsonl(.zst)`.
  *
  * Usage lives in `event_msg` / `token_count` events and is a per-turn delta
  * (`payload.info.last_token_usage`); OpenAI reports cached prompt tokens inside
  * `input_tokens`, so we subtract them to follow the shared normalized shape.
- * Model/cwd/session identity come from the first `session_meta` and the latest
- * `turn_context`; that small amount of cross-line state is persisted in `kv`
- * so incremental scans and daemon restarts continue correctly.
+ * Recent Codex releases compress idle/archived rollouts into `.jsonl.zst` and
+ * index active/historical threads in `~/.codex/state_*.sqlite` (`threads`),
+ * which lets discovery skip tens of thousands of zero-token rollout files.
  */
 
+import { existsSync, promises as fs, realpathSync } from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import type { UsageEvent } from '@token-island/core';
 import { readLinesFromOffset } from '../stream.js';
-import type { FileScanInput, FileScanResult, JsonlSourceSpec, SourceContext } from './types.js';
+import { decompressZstdFile } from '../zstd.js';
+import type { DiscoveredFile, FileScanInput, FileScanResult, JsonlSourceSpec, SourceContext } from './types.js';
 import {
   buildUsageEvent,
   isRecord,
@@ -27,7 +31,10 @@ const SESSION_META_MARKER = Buffer.from('"session_meta"');
 const TURN_CONTEXT_MARKER = Buffer.from('"turn_context"');
 const TOKEN_COUNT_MARKER = Buffer.from('"token_count"');
 const UUID_FILE_PATTERN =
-  /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
+  /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl(?:\.zst)?$/i;
+const STATE_DB_PATTERN = /^state_(\d+)\.sqlite$/;
+const YEAR_DIR_RE = /^\d{4}$/;
+const TWO_DIGIT_DIR_RE = /^\d{2}$/;
 
 interface RawUsage {
   input_tokens: number;
@@ -87,6 +94,17 @@ function subtractUsage(total: RawUsage, previous: RawUsage): RawUsage {
   };
 }
 
+function isSameUsage(a: RawUsage, b: RawUsage): boolean {
+  return (
+    a.input_tokens === b.input_tokens &&
+    a.cached_input_tokens === b.cached_input_tokens &&
+    a.cache_write_input_tokens === b.cache_write_input_tokens &&
+    a.output_tokens === b.output_tokens &&
+    a.reasoning_output_tokens === b.reasoning_output_tokens &&
+    a.total_tokens === b.total_tokens
+  );
+}
+
 /** OpenAI reports cached prompt tokens *inside* input tokens. */
 function normalizeUsage(raw: RawUsage): {
   inputTokens: number;
@@ -105,8 +123,20 @@ function normalizeUsage(raw: RawUsage): {
 }
 
 function fileUuid(filePath: string): string {
-  const match = UUID_FILE_PATTERN.exec(path.basename(filePath));
-  return match && match[1] ? match[1] : path.basename(filePath, '.jsonl');
+  const base = path.basename(filePath);
+  const match = UUID_FILE_PATTERN.exec(base);
+  if (match && match[1]) return match[1];
+  if (base.toLowerCase().endsWith('.jsonl.zst')) return base.slice(0, -'.jsonl.zst'.length);
+  return path.basename(filePath, '.jsonl');
+}
+
+export function isCodexRolloutFile(fileName: string): boolean {
+  if (!fileName.startsWith('rollout-')) return false;
+  return fileName.endsWith('.jsonl') || fileName.endsWith('.jsonl.zst');
+}
+
+export function isCompressedCodexFile(filePath: string): boolean {
+  return filePath.toLowerCase().endsWith('.jsonl.zst');
 }
 
 function loadParserState(raw: string | null): CodexParserState {
@@ -207,6 +237,10 @@ function handleLine(
   const lastUsage = isRecord(info.last_token_usage) ? info.last_token_usage : null;
   const totalUsage = isRecord(info.total_token_usage) ? info.total_token_usage : null;
   const totalRaw = totalUsage ? readRawUsage(totalUsage) : null;
+  if (totalRaw && state.lastTotal && isSameUsage(totalRaw, state.lastTotal)) {
+    // Duplicate snapshot emitted at turn/compaction boundary without new token consumption.
+    return;
+  }
   let raw: RawUsage | null = lastUsage ? readRawUsage(lastUsage) : null;
   if (!raw && totalRaw) {
     raw = state.lastTotal ? subtractUsage(totalRaw, state.lastTotal) : totalRaw;
@@ -240,8 +274,50 @@ function handleLine(
   );
 }
 
+function parseLinesFromBuffer(
+  data: Buffer,
+  onLine: (line: Buffer, nextOffset: number) => void,
+): void {
+  let cursor = 0;
+  while (cursor < data.length) {
+    const newline = data.indexOf(0x0a, cursor);
+    if (newline === -1) {
+      const tail = data.subarray(cursor);
+      if (tail.length > 0) onLine(tail, data.length);
+      break;
+    }
+    const line = data.subarray(cursor, newline);
+    const nextOffset = newline + 1;
+    onLine(line, nextOffset);
+    cursor = nextOffset;
+  }
+}
+
 export async function scanCodexFile(input: FileScanInput): Promise<FileScanResult> {
   const { file, ctx } = input;
+  if (isCompressedCodexFile(file.path)) {
+    const state = emptyState();
+    const events: UsageEvent[] = [];
+    const seen = new Set<string>();
+    const decompressed = await decompressZstdFile(file.path);
+    parseLinesFromBuffer(decompressed.data, (line, nextOffset) => {
+      const before = events.length;
+      handleLine(line, state, file.path, nextOffset, ctx, events);
+      if (events.length === before) return;
+      const event = events[events.length - 1];
+      if (!event) return;
+      if (seen.has(event.id)) events.pop();
+      else seen.add(event.id);
+    });
+    return {
+      events,
+      offset: file.size,
+      size: file.size,
+      mtimeMs: file.mtimeMs,
+      more: false,
+    };
+  }
+
   const state = loadParserState(input.priorParserState);
   const events: UsageEvent[] = [];
   const seen = new Set<string>();
@@ -270,10 +346,197 @@ export async function scanCodexFile(input: FileScanInput): Promise<FileScanResul
   };
 }
 
+function canonicalKey(target: string): string {
+  try {
+    return realpathSync(target);
+  } catch {
+    return path.resolve(target);
+  }
+}
+
+async function locateLatestStateDb(codexRoot: string): Promise<string | null> {
+  let entries;
+  try {
+    entries = await fs.readdir(codexRoot, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  let bestVersion = -1;
+  let bestPath: string | null = null;
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const match = STATE_DB_PATTERN.exec(entry.name);
+    if (!match || !match[1]) continue;
+    const ver = Number.parseInt(match[1], 10);
+    if (Number.isFinite(ver) && ver > bestVersion) {
+      bestVersion = ver;
+      bestPath = path.join(codexRoot, entry.name);
+    }
+  }
+  return bestPath;
+}
+
+function resolveRolloutOnDisk(rawRolloutPath: string, codexRoot: string): string | null {
+  const candidates = [rawRolloutPath];
+  if (rawRolloutPath.endsWith('.jsonl')) {
+    candidates.push(`${rawRolloutPath}.zst`);
+  }
+  const base = path.basename(rawRolloutPath);
+  const archivedPath = path.join(codexRoot, 'archived_sessions', base);
+  candidates.push(archivedPath);
+  if (base.endsWith('.jsonl')) {
+    candidates.push(`${archivedPath}.zst`);
+  }
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+function queryStateDbRolloutPaths(stateDbPath: string, codexRoot: string, cutoffMs: number): string[] | null {
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(stateDbPath, { readOnly: true });
+    try {
+      db.exec('PRAGMA busy_timeout = 500;');
+      db.exec('PRAGMA query_only = ON;');
+    } catch {
+      // Best-effort read-only pragmas.
+    }
+    const hasThreads = db
+      .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'threads' LIMIT 1")
+      .get() as { ok?: unknown } | undefined;
+    if (!hasThreads?.ok) return null;
+
+    const cutoffSec = Math.floor(Math.max(0, cutoffMs) / 1_000);
+    const rows = db
+      .prepare(
+        `SELECT rollout_path FROM threads
+         WHERE tokens_used > 0
+           AND rollout_path IS NOT NULL
+           AND rollout_path != ''
+           AND (
+             (updated_at_ms IS NOT NULL AND updated_at_ms >= ?)
+             OR (updated_at_ms IS NULL AND updated_at >= ?)
+           )`,
+      )
+      .all(Math.max(0, Math.floor(cutoffMs)), cutoffSec) as Array<{ rollout_path?: unknown }>;
+
+    const paths: string[] = [];
+    for (const row of rows) {
+      if (typeof row.rollout_path !== 'string' || row.rollout_path.length === 0) continue;
+      const resolved = resolveRolloutOnDisk(row.rollout_path, codexRoot);
+      if (resolved) paths.push(resolved);
+    }
+    return paths;
+  } catch {
+    return null;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // Ignore close errors.
+    }
+  }
+}
+
+async function walkCodexDir(
+  rootDir: string,
+  minCalendarDate: string | null,
+  addCandidate: (filePath: string) => Promise<void>,
+): Promise<void> {
+  const stack: Array<{ dir: string; depth: number; year?: string; month?: string }> = [{ dir: rootDir, depth: 0 }];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (!current) continue;
+    let entries;
+    try {
+      entries = await fs.readdir(current.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const fullPath = path.join(current.dir, entry.name);
+      if (entry.isDirectory()) {
+        if (current.depth >= 8) continue;
+        // When `state_*.sqlite` already covers historical threads with tokens,
+        // prune `YYYY/MM/DD` date folders strictly older than the scan window
+        // so tens of thousands of historical 0-token `.jsonl.zst` files are skipped.
+        if (minCalendarDate !== null) {
+          if (current.depth === 0 && YEAR_DIR_RE.test(entry.name)) {
+            if (`${entry.name}-12-31` < minCalendarDate) continue;
+            stack.push({ dir: fullPath, depth: 1, year: entry.name });
+            continue;
+          }
+          if (current.depth === 1 && current.year && TWO_DIGIT_DIR_RE.test(entry.name)) {
+            if (`${current.year}-${entry.name}-31` < minCalendarDate) continue;
+            stack.push({ dir: fullPath, depth: 2, year: current.year, month: entry.name });
+            continue;
+          }
+          if (current.depth === 2 && current.year && current.month && TWO_DIGIT_DIR_RE.test(entry.name)) {
+            if (`${current.year}-${current.month}-${entry.name}` < minCalendarDate) continue;
+          }
+        }
+        stack.push({ dir: fullPath, depth: current.depth + 1 });
+        continue;
+      }
+      if (!entry.isFile() || !isCodexRolloutFile(entry.name)) continue;
+      await addCandidate(fullPath);
+    }
+  }
+}
+
+/**
+ * Discovers Codex `.jsonl` and `.jsonl.zst` rollout logs across `sessions/` and
+ * `archived_sessions/`, using `state_*.sqlite` when present to skip zero-token
+ * historical files while still catching brand-new live rollouts.
+ */
+export async function discoverCodexFiles(codexRoot: string, cutoffMs: number): Promise<DiscoveredFile[]> {
+  const discovered = new Map<string, DiscoveredFile>();
+  const addCandidate = async (filePath: string): Promise<void> => {
+    const key = canonicalKey(filePath);
+    if (discovered.has(key)) return;
+    try {
+      const stat = await fs.stat(filePath);
+      if (!stat.isFile()) return;
+      discovered.set(key, { path: filePath, size: stat.size, mtimeMs: Math.floor(stat.mtimeMs) });
+    } catch {
+      // File disappeared or was compressed mid-scan.
+    }
+  };
+
+  const stateDbPath = await locateLatestStateDb(codexRoot);
+  const indexedPaths = stateDbPath ? queryStateDbRolloutPaths(stateDbPath, codexRoot, cutoffMs) : null;
+  if (indexedPaths !== null) {
+    for (const filePath of indexedPaths) {
+      await addCandidate(filePath);
+    }
+  }
+
+  // Pad by 2 days for timezone boundaries; only prune date directories when the SQLite index succeeded.
+  const minCalendarDate =
+    indexedPaths !== null && cutoffMs > 0
+      ? new Date(Math.max(0, cutoffMs - 2 * 86_400_000)).toISOString().slice(0, 10)
+      : null;
+
+  const sessionsDir = path.join(codexRoot, 'sessions');
+  if (existsSync(sessionsDir)) {
+    await walkCodexDir(sessionsDir, minCalendarDate, addCandidate);
+  }
+  const archivedDir = path.join(codexRoot, 'archived_sessions');
+  if (existsSync(archivedDir)) {
+    await walkCodexDir(archivedDir, null, addCandidate);
+  }
+
+  const out = [...discovered.values()];
+  out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return out;
+}
+
 export const codexSource: JsonlSourceSpec = {
   id: 'codex',
   mode: 'append',
   watchDir: (root) => path.join(root, 'sessions'),
-  match: (fileName) => fileName.startsWith('rollout-') && fileName.endsWith('.jsonl'),
+  match: isCodexRolloutFile,
   parseFile: scanCodexFile,
 };

@@ -16,6 +16,8 @@ import type { Store } from './db.js';
 import {
   JSONL_SOURCES,
   discoverAntigravityFiles,
+  discoverCodexFiles,
+  isCompressedCodexFile,
   opencodeDatabaseParser,
   resolveAntigravityRoots,
   scanAntigravityDbFile,
@@ -45,6 +47,7 @@ export interface SourceScanStats {
   source: CollectorSourceId;
   enabled: boolean;
   newEvents: number;
+  updatedEvents?: number;
   filesScanned: number;
   filesPending: number;
   bytesRead: number;
@@ -56,6 +59,7 @@ export interface ScanPassResult {
   startedAt: number;
   durationMs: number;
   newEvents: number;
+  updatedEvents?: number;
   /** True when at least one file still has unread bytes (next pass needed). */
   pending: boolean;
   bytesRead: number;
@@ -162,6 +166,12 @@ export class Scanner {
     const roots = sourceTargets(this.config.paths)
       .filter((target) => target.id !== 'antigravity' && existsSync(target.watchPath))
       .map((target) => target.watchPath);
+    if (this.config.sources.codex) {
+      const archivedCodex = path.join(this.config.paths.codex, 'archived_sessions');
+      if (existsSync(archivedCodex) && !roots.includes(archivedCodex)) {
+        roots.push(archivedCodex);
+      }
+    }
     if (this.config.sources.antigravity) {
       for (const agyRoot of this.activeAntigravityRoots()) {
         if (!roots.includes(agyRoot)) roots.push(agyRoot);
@@ -246,9 +256,19 @@ export class Scanner {
         sources.push(await this.scanAntigravity(ctx, cutoff));
       }
       const newEvents = sources.reduce((sum, source) => sum + source.newEvents, 0);
+      const updatedEvents = sources.reduce((sum, source) => sum + (source.updatedEvents ?? 0), 0);
       const pending = sources.some((source) => source.filesPending > 0);
       const bytesRead = sources.reduce((sum, source) => sum + source.bytesRead, 0);
-      return { startedAt, durationMs: Date.now() - startedAt, newEvents, pending, bytesRead, sources, busy: false };
+      return {
+        startedAt,
+        durationMs: Date.now() - startedAt,
+        newEvents,
+        updatedEvents,
+        pending,
+        bytesRead,
+        sources,
+        busy: false,
+      };
     } finally {
       this.running = false;
     }
@@ -303,19 +323,26 @@ export class Scanner {
     const concurrency = this.options.concurrency ?? 4;
     const fileBudgetBytes = this.options.fileBudgetBytes ?? 64 * 1024 * 1024;
     let newEvents = 0;
+    let updatedEvents = 0;
     let filesScanned = 0;
     let filesPending = 0;
     let bytesRead = 0;
     let lastError: string | null = null;
 
     const recordEvents = (events: readonly UsageEvent[]): void => {
-      const inserted = this.store.insertEvents(events);
+      const inserted = this.store.insertEvents(events, ctx.prices);
       if (inserted.inserted.length > 0) {
         this.aggregator.addMany(inserted.inserted);
         newEvents += inserted.inserted.length;
         const latest = inserted.inserted.reduce((max, event) => Math.max(max, event.ts), 0);
         status.events += inserted.inserted.length;
         status.lastEventAt = status.lastEventAt === null ? latest : Math.max(status.lastEventAt, latest);
+      }
+      if (inserted.updated.length > 0) {
+        for (const pair of inserted.updated) {
+          this.aggregator.update(pair.previous, pair.next);
+        }
+        updatedEvents += inserted.updated.length;
       }
     };
 
@@ -414,6 +441,7 @@ export class Scanner {
       source: 'antigravity',
       enabled: true,
       newEvents,
+      updatedEvents,
       filesScanned,
       filesPending,
       bytesRead,
@@ -435,19 +463,26 @@ export class Scanner {
     const watermarkRaw = this.store.getKv('opencode.watermark');
     const watermark = watermarkRaw ? Number.parseInt(watermarkRaw, 10) : 0;
     let newEvents = 0;
+    let updatedEvents = 0;
     let error: string | null = null;
     try {
       const result = await opencodeDatabaseParser(
         { ...ctx, dbPath: watchPath },
         Number.isFinite(watermark) ? watermark : 0,
       );
-      const inserted = this.store.insertEvents(result.events);
+      const inserted = this.store.insertEvents(result.events, ctx.prices);
       if (inserted.inserted.length > 0) {
         this.aggregator.addMany(inserted.inserted);
         newEvents = inserted.inserted.length;
         const latest = inserted.inserted.reduce((max, event) => Math.max(max, event.ts), 0);
         status.events += newEvents;
         status.lastEventAt = status.lastEventAt === null ? latest : Math.max(status.lastEventAt, latest);
+      }
+      if (inserted.updated.length > 0) {
+        for (const pair of inserted.updated) {
+          this.aggregator.update(pair.previous, pair.next);
+        }
+        updatedEvents = inserted.updated.length;
       }
       this.store.setKv('opencode.watermark', String(result.watermark));
       status.error = null;
@@ -459,6 +494,7 @@ export class Scanner {
       source: 'opencode',
       enabled: true,
       newEvents,
+      updatedEvents,
       filesScanned: 1,
       filesPending: 0,
       bytesRead: 0,
@@ -476,22 +512,30 @@ export class Scanner {
     const status = this.statusFor(spec.id);
     const root = this.config.paths[spec.id];
     const watchPath = spec.watchDir(root);
-    if (!this.config.sources[spec.id] || !existsSync(watchPath)) {
+    const hasCodexSurface =
+      spec.id === 'codex' &&
+      (existsSync(watchPath) ||
+        existsSync(path.join(root, 'archived_sessions')) ||
+        existsSync(path.join(root, 'state_5.sqlite')));
+    if (!this.config.sources[spec.id] || (!existsSync(watchPath) && !hasCodexSurface)) {
       status.enabled = false;
       status.error = null;
       return this.emptyStats(spec.id);
     }
     status.enabled = true;
 
-    const files = await discoverFiles(watchPath, spec.match);
+    const files =
+      spec.id === 'codex'
+        ? await discoverCodexFiles(root, cutoff)
+        : await discoverFiles(watchPath, spec.match);
     const jobs: Array<{ file: DiscoveredFile; prior: StoredFileState | null }> = [];
     for (const file of files) {
       const prior = this.store.getFileState(file.path);
       if (prior) {
         // A partially consumed file (byte budget) still has offset < size and
         // must be picked up again even when (size, mtime) look unchanged.
-        const fullyConsumed =
-          spec.mode === 'append' ? prior.offset >= file.size : true;
+        const wholeFile = spec.mode !== 'append' || (spec.id === 'codex' && isCompressedCodexFile(file.path));
+        const fullyConsumed = wholeFile ? true : prior.offset >= file.size;
         if (fullyConsumed && prior.mtimeMs === file.mtimeMs && prior.size === file.size) continue;
       } else if (file.mtimeMs < cutoff) {
         continue;
@@ -502,6 +546,7 @@ export class Scanner {
     const concurrency = this.options.concurrency ?? 4;
     const fileBudgetBytes = this.options.fileBudgetBytes ?? 64 * 1024 * 1024;
     let newEvents = 0;
+    let updatedEvents = 0;
     let filesScanned = 0;
     let filesPending = 0;
     let bytesRead = 0;
@@ -521,15 +566,22 @@ export class Scanner {
           maxBytes: fileBudgetBytes,
         } satisfies FileScanInput);
         const startOffset = effectivePrior?.offset ?? 0;
-        if (spec.mode === 'append') bytesRead += Math.max(0, result.offset - startOffset);
+        const wholeFile = spec.mode !== 'append' || (spec.id === 'codex' && isCompressedCodexFile(job.file.path));
+        if (!wholeFile) bytesRead += Math.max(0, result.offset - startOffset);
         else bytesRead += job.file.size;
-        const inserted = this.store.insertEvents(result.events);
+        const inserted = this.store.insertEvents(result.events, ctx.prices);
         if (inserted.inserted.length > 0) {
           this.aggregator.addMany(inserted.inserted);
           newEvents += inserted.inserted.length;
           const latest = inserted.inserted.reduce((max, event) => Math.max(max, event.ts), 0);
           status.events += inserted.inserted.length;
           status.lastEventAt = status.lastEventAt === null ? latest : Math.max(status.lastEventAt, latest);
+        }
+        if (inserted.updated.length > 0) {
+          for (const pair of inserted.updated) {
+            this.aggregator.update(pair.previous, pair.next);
+          }
+          updatedEvents += inserted.updated.length;
         }
         this.store.setFileState(job.file.path, {
           offset: result.offset,
@@ -553,6 +605,7 @@ export class Scanner {
       source: spec.id,
       enabled: true,
       newEvents,
+      updatedEvents,
       filesScanned,
       filesPending,
       bytesRead,

@@ -227,6 +227,24 @@ export class D1Store implements CloudStore {
     return now;
   }
 
+  async getUserTimezone(username: string): Promise<string | null> {
+    const row = await this.db
+      .prepare('SELECT value FROM meta WHERE key = ?')
+      .bind(`tz:${username}`)
+      .first<{ value?: unknown }>();
+    return typeof row?.value === 'string' && row.value.length > 0 ? row.value : null;
+  }
+
+  async setUserTimezone(username: string, timezone: string, now: number): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO meta (key, value, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      )
+      .bind(`tz:${username}`, timezone, now)
+      .run();
+  }
+
   async upsertDays(
     username: string,
     days: CloudDay[],

@@ -244,7 +244,7 @@ async function runDaemon(config: LoadedConfig, store: Store, parentPid?: number)
       const pass = await scanner.scanAll(source);
       if (pass.busy) return;
       logScanPass(pass, scanner.stats().events);
-      if (pass.newEvents > 0) cloud.onNewEvents();
+      if (pass.newEvents > 0 || (pass.updatedEvents ?? 0) > 0) cloud.onNewEvents();
       for (const sourceStat of pass.sources) {
         const previous = notifiedError.get(sourceStat.source) ?? null;
         if (sourceStat.error && sourceStat.error !== previous) {
@@ -289,7 +289,10 @@ async function runDaemon(config: LoadedConfig, store: Store, parentPid?: number)
     if (watchdogTimer) clearInterval(watchdogTimer);
     cloud.stop();
     try {
-      await server.close();
+      await Promise.race([
+        server.close(),
+        new Promise<void>((done) => setTimeout(done, 2_000).unref?.()),
+      ]);
       const deadline = Date.now() + 3_000;
       while (scanner.isRunning && Date.now() < deadline && watchdogError === null) {
         await new Promise((done) => setTimeout(done, 25));
@@ -301,7 +304,15 @@ async function runDaemon(config: LoadedConfig, store: Store, parentPid?: number)
 
   return await new Promise<number>((resolve) => {
     const onSignal = (signal: string, exitCode = 0): void => {
-      void shutdown(signal).then(() => resolve(exitCode));
+      // Guarantee termination even if a wedged libuv request or socket keeps the event loop alive.
+      const forceExit = setTimeout(() => {
+        process.exit(exitCode);
+      }, 4_000);
+      forceExit.unref?.();
+      void shutdown(signal).then(
+        () => resolve(exitCode),
+        () => resolve(exitCode),
+      );
     };
     process.once('SIGINT', () => onSignal('SIGINT', 0));
     process.once('SIGTERM', () => onSignal('SIGTERM', 0));

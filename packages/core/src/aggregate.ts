@@ -575,6 +575,105 @@ export class EventAggregator {
     for (const event of events) this.add(event);
   }
 
+  /**
+   * Applies an in-place monotonic token upgrade for an already-counted event
+   * (e.g. a live streaming assistant message whose final line settled with
+   * higher `outputTokens`) without incrementing message or event counters.
+   */
+  update(previous: UsageEvent, next: UsageEvent): void {
+    const dInput = next.inputTokens - previous.inputTokens;
+    const dOutput = next.outputTokens - previous.outputTokens;
+    const dCacheRead = next.cacheReadTokens - previous.cacheReadTokens;
+    const dCacheWrite = next.cacheWriteTokens - previous.cacheWriteTokens;
+    const dReasoning = next.reasoningTokens - previous.reasoningTokens;
+    const dTotal = next.totalTokens - previous.totalTokens;
+    const prevCost = previous.costUsd ?? 0;
+    const nextCost = next.costUsd ?? 0;
+    const dCost = nextCost - prevCost;
+    const prevUnpriced = previous.costUsd === null ? previous.totalTokens : 0;
+    const nextUnpriced = next.costUsd === null ? next.totalTokens : 0;
+    const dUnpriced = nextUnpriced - prevUnpriced;
+
+    if (
+      dInput === 0 &&
+      dOutput === 0 &&
+      dCacheRead === 0 &&
+      dCacheWrite === 0 &&
+      dReasoning === 0 &&
+      dTotal === 0 &&
+      dCost === 0 &&
+      dUnpriced === 0
+    ) {
+      return;
+    }
+
+    const date = previous.date || dateKey(previous.ts, this.timezone);
+    const hour = Number.isFinite(previous.hour)
+      ? Math.min(23, Math.max(0, Math.floor(previous.hour)))
+      : localHour(previous.ts, this.timezone);
+    const modelKey = previous.model || 'unknown';
+    const projectKey = previous.project || 'unknown';
+
+    const point = this.daily.get(date);
+    if (point) {
+      point.inputTokens += dInput;
+      point.outputTokens += dOutput;
+      point.cacheReadTokens += dCacheRead;
+      point.cacheWriteTokens += dCacheWrite;
+      point.reasoningTokens += dReasoning;
+      point.totalTokens += dTotal;
+      point.unpricedTokens += dUnpriced;
+      point.costUsd += dCost;
+    }
+
+    const bucket = this.hourlyByDate.get(date)?.[hour];
+    if (bucket) {
+      bucket.totalTokens += dTotal;
+      bucket.costUsd += dCost;
+    }
+
+    const modelRow = this.modelsByDate.get(date)?.get(modelKey);
+    if (modelRow) {
+      modelRow.totalTokens += dTotal;
+      modelRow.costUsd += dCost;
+    }
+    const sourceRow = this.sourcesByDate.get(date)?.get(previous.source);
+    if (sourceRow) {
+      sourceRow.totalTokens += dTotal;
+      sourceRow.costUsd += dCost;
+    }
+    const projectRow = this.projectsByDate.get(date)?.get(projectKey);
+    if (projectRow) {
+      projectRow.totalTokens += dTotal;
+      projectRow.costUsd += dCost;
+    }
+
+    const cellKey = `${modelKey}\u0000${previous.source}\u0000${projectKey}`;
+    const cell = this.cubesByDate.get(date)?.get(cellKey);
+    if (cell) {
+      cell.inputTokens += dInput;
+      cell.outputTokens += dOutput;
+      cell.cacheReadTokens += dCacheRead;
+      cell.cacheWriteTokens += dCacheWrite;
+      cell.reasoningTokens += dReasoning;
+      cell.totalTokens += dTotal;
+      cell.costUsd += dCost;
+    }
+
+    const sessionKey = `${previous.source}:${previous.sessionId}`;
+    const existingSession = this.sessions.get(sessionKey);
+    if (existingSession) {
+      existingSession.totalTokens += dTotal;
+      existingSession.updatedAt = Math.max(existingSession.updatedAt, next.ts);
+    }
+
+    if (dUnpriced !== 0) {
+      const updatedUnpriced = Math.max(0, (this.unpricedModels.get(modelKey) ?? 0) + dUnpriced);
+      if (updatedUnpriced > 0) this.unpricedModels.set(modelKey, updatedUnpriced);
+      else this.unpricedModels.delete(modelKey);
+    }
+  }
+
   private bump(
     store: Map<string, Map<string, BreakdownAgg>>,
     date: string,

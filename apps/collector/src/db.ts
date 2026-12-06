@@ -8,7 +8,8 @@
 import { mkdirSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { SourceId, UsageEvent } from '@token-island/core';
+import { estimateCostUsd } from '@token-island/core';
+import type { PriceOverride, SourceId, UsageEvent } from '@token-island/core';
 
 export interface StoredFileState {
   offset: number;
@@ -87,6 +88,21 @@ INSERT INTO events (
 ON CONFLICT(id) DO NOTHING
 `;
 
+const SELECT_EVENT_BY_ID = 'SELECT * FROM events WHERE id = ?';
+
+const UPDATE_EVENT_TOKENS = `
+UPDATE events SET
+  input_tokens = ?,
+  output_tokens = ?,
+  cache_read_tokens = ?,
+  cache_write_tokens = ?,
+  reasoning_tokens = ?,
+  total_tokens = ?,
+  cost_usd = ?,
+  ingested_at = ?
+WHERE id = ?
+`;
+
 function toNumber(value: unknown, fallback = 0): number {
   const parsed = typeof value === 'number' ? value : Number(value);
   return Number.isFinite(parsed) ? parsed : fallback;
@@ -116,10 +132,17 @@ function rowToEvent(row: EventRow): UsageEvent {
   };
 }
 
+export interface UpdatedEventPair {
+  previous: UsageEvent;
+  next: UsageEvent;
+}
+
 export interface InsertResult {
   /** Events written to SQLite (duplicates skipped). */
   inserted: UsageEvent[];
-  /** Number of events skipped because their id already existed. */
+  /** Existing events whose token counters grew monotonically (e.g. streaming completion). */
+  updated: UpdatedEventPair[];
+  /** Number of events skipped because their id already existed with >= token counts. */
   duplicates: number;
 }
 
@@ -138,14 +161,18 @@ export class Store {
   }
 
   /**
-   * Inserts a batch of events in a single transaction.  Returns only the
-   * events that were actually written so the in-memory aggregator stays exact.
+   * Inserts a batch of events in a single transaction, upgrading any existing
+   * row whose token counters grew monotonically (e.g. an in-flight streaming
+   * message observed across two scan passes).
    */
-  insertEvents(events: readonly UsageEvent[]): InsertResult {
-    if (events.length === 0) return { inserted: [], duplicates: 0 };
+  insertEvents(events: readonly UsageEvent[], prices: PriceOverride[] = []): InsertResult {
+    if (events.length === 0) return { inserted: [], updated: [], duplicates: 0 };
     const inserted: UsageEvent[] = [];
+    const updated: UpdatedEventPair[] = [];
     let duplicates = 0;
     const statement = this.db.prepare(INSERT_EVENT);
+    const selectById = this.db.prepare(SELECT_EVENT_BY_ID);
+    const updateTokens = this.db.prepare(UPDATE_EVENT_TOKENS);
     this.db.exec('BEGIN');
     try {
       const ingestedAt = Date.now();
@@ -172,8 +199,69 @@ export class Store {
           event.costUsd,
           ingestedAt,
         );
-        if (Number(result.changes) > 0) inserted.push(event);
-        else duplicates += 1;
+        if (Number(result.changes) > 0) {
+          inserted.push(event);
+          continue;
+        }
+
+        const existingRow = selectById.get(event.id) as unknown as EventRow | undefined;
+        if (!existingRow) {
+          duplicates += 1;
+          continue;
+        }
+        const previous = rowToEvent(existingRow);
+        const inputTokens = Math.max(previous.inputTokens, event.inputTokens);
+        const outputTokens = Math.max(previous.outputTokens, event.outputTokens);
+        const cacheReadTokens = Math.max(previous.cacheReadTokens, event.cacheReadTokens);
+        const cacheWriteTokens = Math.max(previous.cacheWriteTokens, event.cacheWriteTokens);
+        const reasoningTokens = Math.min(outputTokens, Math.max(previous.reasoningTokens, event.reasoningTokens));
+        if (
+          inputTokens === previous.inputTokens &&
+          outputTokens === previous.outputTokens &&
+          cacheReadTokens === previous.cacheReadTokens &&
+          cacheWriteTokens === previous.cacheWriteTokens &&
+          reasoningTokens === previous.reasoningTokens
+        ) {
+          duplicates += 1;
+          continue;
+        }
+
+        const totalTokens = inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
+        const recomputedCost = estimateCostUsd(
+          { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens },
+          previous.model,
+          previous.provider,
+          prices,
+        );
+        const costUsd =
+          recomputedCost !== null
+            ? recomputedCost
+            : event.costUsd !== null
+              ? Math.max(previous.costUsd ?? 0, event.costUsd)
+              : previous.costUsd;
+
+        updateTokens.run(
+          inputTokens,
+          outputTokens,
+          cacheReadTokens,
+          cacheWriteTokens,
+          reasoningTokens,
+          totalTokens,
+          costUsd,
+          ingestedAt,
+          previous.id,
+        );
+        const next: UsageEvent = {
+          ...previous,
+          inputTokens,
+          outputTokens,
+          cacheReadTokens,
+          cacheWriteTokens,
+          reasoningTokens,
+          totalTokens,
+          costUsd,
+        };
+        updated.push({ previous, next });
       }
       this.db.exec('COMMIT');
     } catch (error) {
@@ -184,7 +272,7 @@ export class Store {
       }
       throw error;
     }
-    return { inserted, duplicates };
+    return { inserted, updated, duplicates };
   }
 
   getFileState(filePath: string): StoredFileState | null {
