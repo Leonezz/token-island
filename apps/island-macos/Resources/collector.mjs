@@ -494,6 +494,85 @@ var EventAggregator = class {
   addMany(events) {
     for (const event of events) this.add(event);
   }
+  /**
+   * Applies an in-place monotonic token upgrade for an already-counted event
+   * (e.g. a live streaming assistant message whose final line settled with
+   * higher `outputTokens`) without incrementing message or event counters.
+   */
+  update(previous, next) {
+    const dInput = next.inputTokens - previous.inputTokens;
+    const dOutput = next.outputTokens - previous.outputTokens;
+    const dCacheRead = next.cacheReadTokens - previous.cacheReadTokens;
+    const dCacheWrite = next.cacheWriteTokens - previous.cacheWriteTokens;
+    const dReasoning = next.reasoningTokens - previous.reasoningTokens;
+    const dTotal = next.totalTokens - previous.totalTokens;
+    const prevCost = previous.costUsd ?? 0;
+    const nextCost = next.costUsd ?? 0;
+    const dCost = nextCost - prevCost;
+    const prevUnpriced = previous.costUsd === null ? previous.totalTokens : 0;
+    const nextUnpriced = next.costUsd === null ? next.totalTokens : 0;
+    const dUnpriced = nextUnpriced - prevUnpriced;
+    if (dInput === 0 && dOutput === 0 && dCacheRead === 0 && dCacheWrite === 0 && dReasoning === 0 && dTotal === 0 && dCost === 0 && dUnpriced === 0) {
+      return;
+    }
+    const date = previous.date || dateKey(previous.ts, this.timezone);
+    const hour = Number.isFinite(previous.hour) ? Math.min(23, Math.max(0, Math.floor(previous.hour))) : localHour(previous.ts, this.timezone);
+    const modelKey = previous.model || "unknown";
+    const projectKey = previous.project || "unknown";
+    const point = this.daily.get(date);
+    if (point) {
+      point.inputTokens += dInput;
+      point.outputTokens += dOutput;
+      point.cacheReadTokens += dCacheRead;
+      point.cacheWriteTokens += dCacheWrite;
+      point.reasoningTokens += dReasoning;
+      point.totalTokens += dTotal;
+      point.unpricedTokens += dUnpriced;
+      point.costUsd += dCost;
+    }
+    const bucket = this.hourlyByDate.get(date)?.[hour];
+    if (bucket) {
+      bucket.totalTokens += dTotal;
+      bucket.costUsd += dCost;
+    }
+    const modelRow = this.modelsByDate.get(date)?.get(modelKey);
+    if (modelRow) {
+      modelRow.totalTokens += dTotal;
+      modelRow.costUsd += dCost;
+    }
+    const sourceRow = this.sourcesByDate.get(date)?.get(previous.source);
+    if (sourceRow) {
+      sourceRow.totalTokens += dTotal;
+      sourceRow.costUsd += dCost;
+    }
+    const projectRow = this.projectsByDate.get(date)?.get(projectKey);
+    if (projectRow) {
+      projectRow.totalTokens += dTotal;
+      projectRow.costUsd += dCost;
+    }
+    const cellKey = `${modelKey}\0${previous.source}\0${projectKey}`;
+    const cell = this.cubesByDate.get(date)?.get(cellKey);
+    if (cell) {
+      cell.inputTokens += dInput;
+      cell.outputTokens += dOutput;
+      cell.cacheReadTokens += dCacheRead;
+      cell.cacheWriteTokens += dCacheWrite;
+      cell.reasoningTokens += dReasoning;
+      cell.totalTokens += dTotal;
+      cell.costUsd += dCost;
+    }
+    const sessionKey = `${previous.source}:${previous.sessionId}`;
+    const existingSession = this.sessions.get(sessionKey);
+    if (existingSession) {
+      existingSession.totalTokens += dTotal;
+      existingSession.updatedAt = Math.max(existingSession.updatedAt, next.ts);
+    }
+    if (dUnpriced !== 0) {
+      const updatedUnpriced = Math.max(0, (this.unpricedModels.get(modelKey) ?? 0) + dUnpriced);
+      if (updatedUnpriced > 0) this.unpricedModels.set(modelKey, updatedUnpriced);
+      else this.unpricedModels.delete(modelKey);
+    }
+  }
   bump(store, date, key, label, color, event) {
     let map = store.get(date);
     if (!map) {
@@ -1311,6 +1390,19 @@ INSERT INTO events (
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO NOTHING
 `;
+var SELECT_EVENT_BY_ID = "SELECT * FROM events WHERE id = ?";
+var UPDATE_EVENT_TOKENS = `
+UPDATE events SET
+  input_tokens = ?,
+  output_tokens = ?,
+  cache_read_tokens = ?,
+  cache_write_tokens = ?,
+  reasoning_tokens = ?,
+  total_tokens = ?,
+  cost_usd = ?,
+  ingested_at = ?
+WHERE id = ?
+`;
 function toNumber(value, fallback = 0) {
   const parsed = typeof value === "number" ? value : Number(value);
   return Number.isFinite(parsed) ? parsed : fallback;
@@ -1351,14 +1443,18 @@ var Store = class {
     this.db.exec(SCHEMA);
   }
   /**
-   * Inserts a batch of events in a single transaction.  Returns only the
-   * events that were actually written so the in-memory aggregator stays exact.
+   * Inserts a batch of events in a single transaction, upgrading any existing
+   * row whose token counters grew monotonically (e.g. an in-flight streaming
+   * message observed across two scan passes).
    */
-  insertEvents(events) {
-    if (events.length === 0) return { inserted: [], duplicates: 0 };
+  insertEvents(events, prices = []) {
+    if (events.length === 0) return { inserted: [], updated: [], duplicates: 0 };
     const inserted = [];
+    const updated = [];
     let duplicates = 0;
     const statement = this.db.prepare(INSERT_EVENT);
+    const selectById = this.db.prepare(SELECT_EVENT_BY_ID);
+    const updateTokens = this.db.prepare(UPDATE_EVENT_TOKENS);
     this.db.exec("BEGIN");
     try {
       const ingestedAt = Date.now();
@@ -1385,8 +1481,55 @@ var Store = class {
           event.costUsd,
           ingestedAt
         );
-        if (Number(result.changes) > 0) inserted.push(event);
-        else duplicates += 1;
+        if (Number(result.changes) > 0) {
+          inserted.push(event);
+          continue;
+        }
+        const existingRow = selectById.get(event.id);
+        if (!existingRow) {
+          duplicates += 1;
+          continue;
+        }
+        const previous = rowToEvent(existingRow);
+        const inputTokens = Math.max(previous.inputTokens, event.inputTokens);
+        const outputTokens = Math.max(previous.outputTokens, event.outputTokens);
+        const cacheReadTokens = Math.max(previous.cacheReadTokens, event.cacheReadTokens);
+        const cacheWriteTokens = Math.max(previous.cacheWriteTokens, event.cacheWriteTokens);
+        const reasoningTokens = Math.min(outputTokens, Math.max(previous.reasoningTokens, event.reasoningTokens));
+        if (inputTokens === previous.inputTokens && outputTokens === previous.outputTokens && cacheReadTokens === previous.cacheReadTokens && cacheWriteTokens === previous.cacheWriteTokens && reasoningTokens === previous.reasoningTokens) {
+          duplicates += 1;
+          continue;
+        }
+        const totalTokens = inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
+        const recomputedCost = estimateCostUsd(
+          { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens },
+          previous.model,
+          previous.provider,
+          prices
+        );
+        const costUsd = recomputedCost !== null ? recomputedCost : event.costUsd !== null ? Math.max(previous.costUsd ?? 0, event.costUsd) : previous.costUsd;
+        updateTokens.run(
+          inputTokens,
+          outputTokens,
+          cacheReadTokens,
+          cacheWriteTokens,
+          reasoningTokens,
+          totalTokens,
+          costUsd,
+          ingestedAt,
+          previous.id
+        );
+        const next = {
+          ...previous,
+          inputTokens,
+          outputTokens,
+          cacheReadTokens,
+          cacheWriteTokens,
+          reasoningTokens,
+          totalTokens,
+          costUsd
+        };
+        updated.push({ previous, next });
       }
       this.db.exec("COMMIT");
     } catch (error) {
@@ -1396,7 +1539,7 @@ var Store = class {
       }
       throw error;
     }
-    return { inserted, duplicates };
+    return { inserted, updated, duplicates };
   }
   getFileState(filePath) {
     const row = this.db.prepare("SELECT offset, mtime_ms, size FROM file_state WHERE path = ?").get(filePath);
@@ -1475,7 +1618,7 @@ var Store = class {
 };
 
 // apps/collector/src/scanner.ts
-import { existsSync as existsSync3, promises as fs3 } from "node:fs";
+import { existsSync as existsSync4, promises as fs4 } from "node:fs";
 import path9 from "node:path";
 
 // apps/collector/src/sources/index.ts
@@ -2183,6 +2326,12 @@ function resolveCandidateModel(usageModelId, rowModelRaw, rowModelId, fallbackMo
   if (fallbackModel && modelResolutionRank(fallbackModel) >= 2) return fallbackModel;
   return idModel ?? rowModel ?? fallbackModel ?? DEFAULT_MODEL;
 }
+function canMergeCandidates(a, b) {
+  if (a.strongIdentities.length > 0 && b.strongIdentities.length > 0) {
+    return a.strongIdentities.some((id) => b.strongIdentities.includes(id));
+  }
+  return true;
+}
 function mergeCandidateInto(target, incoming) {
   target.inputTokens = Math.max(target.inputTokens, incoming.inputTokens);
   target.outputTokens = Math.max(target.outputTokens, incoming.outputTokens);
@@ -2208,6 +2357,9 @@ function mergeCandidateInto(target, incoming) {
   }
   for (const id of incoming.identities) {
     if (!target.identities.includes(id)) target.identities.push(id);
+  }
+  for (const id of incoming.strongIdentities) {
+    if (!target.strongIdentities.includes(id)) target.strongIdentities.push(id);
   }
 }
 function scanAntigravityDbFile(dbPath, sessionId, ctx) {
@@ -2303,7 +2455,6 @@ function scanAntigravityDbFile(dbPath, sessionId, ctx) {
     for (const { idx, meta } of genRows) {
       const stepKeys = meta.stepIndices.length > 0 ? meta.stepIndices.map((s) => `step:${sessionId}:${s}`) : [`gen:${sessionId}:${idx}`];
       const keys = [...stepKeys];
-      if (meta.executionId) keys.push(`exec:${meta.executionId}`);
       if (meta.usage) keys.push(...usageIdentityKeys(meta.usage));
       for (const retry of meta.retryUsages) keys.push(...usageIdentityKeys(retry));
       rememberTs(keys, meta.timestamp, 3);
@@ -2352,6 +2503,7 @@ function scanAntigravityDbFile(dbPath, sessionId, ctx) {
       const msg = preferredMessageId(usage);
       candidates.push({
         identities,
+        strongIdentities: ownKeys,
         fallbackKey: opts.fallbackKey,
         messageId: msg.id,
         messageIdRank: msg.rank,
@@ -2398,7 +2550,6 @@ function scanAntigravityDbFile(dbPath, sessionId, ctx) {
       if (explicitGenModel) runningGenModel = explicitGenModel;
       const stepModel = meta.stepIndices.map((s) => executorStepModels.get(s)).find((m) => Boolean(m)) ?? runningGenModel;
       const genIdentities = meta.stepIndices.length > 0 ? meta.stepIndices.map((s) => `step:${sessionId}:${s}`) : [`gen:${sessionId}:${idx}`];
-      if (meta.executionId) genIdentities.unshift(`exec:${meta.executionId}`);
       const primaryFallbackKey = meta.stepIndices[0] !== void 0 ? `step:${meta.stepIndices[0]}` : `gen:${idx}`;
       if (meta.usage) {
         pushUsage(meta.usage, {
@@ -2408,7 +2559,7 @@ function scanAntigravityDbFile(dbPath, sessionId, ctx) {
           providerId: null,
           directTs: meta.timestamp,
           fallbackIdentities: genIdentities,
-          fallbackKey: meta.executionId ? `exec:${meta.executionId}` : primaryFallbackKey
+          fallbackKey: primaryFallbackKey
         });
       }
       meta.retryUsages.forEach((retry, retryIdx) => {
@@ -2429,7 +2580,12 @@ function scanAntigravityDbFile(dbPath, sessionId, ctx) {
       const matched = /* @__PURE__ */ new Set();
       for (const id of item.identities) {
         const existing = keyToSlot.get(id);
-        if (existing !== void 0) matched.add(existing);
+        if (existing !== void 0) {
+          const slot = slots[existing];
+          if (slot && canMergeCandidates(slot, item)) {
+            matched.add(existing);
+          }
+        }
       }
       if (matched.size === 0) {
         const slotIdx = slots.length;
@@ -2443,7 +2599,7 @@ function scanAntigravityDbFile(dbPath, sessionId, ctx) {
       for (let i = 1; i < ordered.length; i += 1) {
         const dupIdx = ordered[i];
         const dup = slots[dupIdx];
-        if (dup) {
+        if (dup && canMergeCandidates(target, dup)) {
           mergeCandidateInto(target, dup);
           slots[dupIdx] = null;
         }
@@ -2859,10 +3015,41 @@ function parseClaudeLine(line, filePath, offsetAfter, ctx) {
     ctx
   );
 }
+function mergeClaudeEvents(existing, incoming, ctx) {
+  const inputTokens = Math.max(existing.inputTokens, incoming.inputTokens);
+  const outputTokens = Math.max(existing.outputTokens, incoming.outputTokens);
+  const cacheReadTokens = Math.max(existing.cacheReadTokens, incoming.cacheReadTokens);
+  const cacheWriteTokens = Math.max(existing.cacheWriteTokens, incoming.cacheWriteTokens);
+  const reasoningTokens = Math.min(outputTokens, Math.max(existing.reasoningTokens, incoming.reasoningTokens));
+  if (inputTokens === existing.inputTokens && outputTokens === existing.outputTokens && cacheReadTokens === existing.cacheReadTokens && cacheWriteTokens === existing.cacheWriteTokens && reasoningTokens === existing.reasoningTokens) {
+    return existing;
+  }
+  return buildUsageEvent(
+    {
+      id: existing.id,
+      source: "claude",
+      sessionId: existing.sessionId,
+      messageId: existing.messageId || incoming.messageId,
+      ts: existing.ts,
+      model: incoming.model || existing.model,
+      provider: existing.provider || incoming.provider,
+      agent: existing.agent,
+      cwd: existing.cwd || incoming.cwd,
+      counts: {
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        cacheWriteTokens,
+        reasoningTokens
+      }
+    },
+    ctx
+  );
+}
 async function scanClaudeFile(input) {
   const { file, ctx } = input;
   const events = [];
-  const seen = /* @__PURE__ */ new Set();
+  const indexById = /* @__PURE__ */ new Map();
   const read = await readLinesFromOffset(file.path, {
     start: startOffsetFor(file, input.prior),
     maxBytes: input.maxBytes,
@@ -2871,8 +3058,13 @@ async function scanClaudeFile(input) {
       if (!looksLikeAssistantLine(line)) return;
       const event = parseClaudeLine(line, file.path, nextOffset, ctx);
       if (!event) return;
-      if (seen.has(event.id)) return;
-      seen.add(event.id);
+      const existingIdx = indexById.get(event.id);
+      if (existingIdx !== void 0) {
+        const prev = events[existingIdx];
+        if (prev) events[existingIdx] = mergeClaudeEvents(prev, event, ctx);
+        return;
+      }
+      indexById.set(event.id, events.length);
       events.push(event);
     }
   });
@@ -2893,206 +3085,9 @@ var claudeSource = {
 };
 
 // apps/collector/src/sources/codex.ts
+import { existsSync as existsSync3, promises as fs3, realpathSync as realpathSync2 } from "node:fs";
 import path6 from "node:path";
-var SESSION_META_MARKER = Buffer.from('"session_meta"');
-var TURN_CONTEXT_MARKER = Buffer.from('"turn_context"');
-var TOKEN_COUNT_MARKER = Buffer.from('"token_count"');
-var UUID_FILE_PATTERN = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
-function emptyState() {
-  return {
-    version: 1,
-    sessionId: "",
-    cwd: "",
-    model: "",
-    provider: "",
-    agent: "main",
-    hasSessionMeta: false,
-    lastTotal: null
-  };
-}
-function readRawUsage(value) {
-  return {
-    input_tokens: nonNegativeInt(value.input_tokens),
-    cached_input_tokens: nonNegativeInt(value.cached_input_tokens),
-    cache_write_input_tokens: nonNegativeInt(value.cache_write_input_tokens),
-    output_tokens: nonNegativeInt(value.output_tokens),
-    reasoning_output_tokens: nonNegativeInt(value.reasoning_output_tokens),
-    total_tokens: nonNegativeInt(value.total_tokens)
-  };
-}
-function subtractUsage(total, previous) {
-  return {
-    input_tokens: Math.max(0, total.input_tokens - previous.input_tokens),
-    cached_input_tokens: Math.max(0, total.cached_input_tokens - previous.cached_input_tokens),
-    cache_write_input_tokens: Math.max(0, total.cache_write_input_tokens - previous.cache_write_input_tokens),
-    output_tokens: Math.max(0, total.output_tokens - previous.output_tokens),
-    reasoning_output_tokens: Math.max(0, total.reasoning_output_tokens - previous.reasoning_output_tokens),
-    total_tokens: Math.max(0, total.total_tokens - previous.total_tokens)
-  };
-}
-function normalizeUsage(raw) {
-  return {
-    inputTokens: Math.max(0, raw.input_tokens - raw.cached_input_tokens),
-    outputTokens: raw.output_tokens,
-    cacheReadTokens: raw.cached_input_tokens,
-    cacheWriteTokens: raw.cache_write_input_tokens,
-    reasoningTokens: raw.reasoning_output_tokens
-  };
-}
-function fileUuid(filePath) {
-  const match = UUID_FILE_PATTERN.exec(path6.basename(filePath));
-  return match && match[1] ? match[1] : path6.basename(filePath, ".jsonl");
-}
-function loadParserState(raw) {
-  if (!raw) return emptyState();
-  try {
-    const parsed = JSON.parse(raw);
-    if (!isRecord2(parsed)) return emptyState();
-    const state = emptyState();
-    state.sessionId = stringValue(parsed.sessionId);
-    state.cwd = stringValue(parsed.cwd);
-    state.model = stringValue(parsed.model);
-    state.provider = stringValue(parsed.provider);
-    state.agent = stringValue(parsed.agent) || "main";
-    state.hasSessionMeta = parsed.hasSessionMeta === true;
-    if (isRecord2(parsed.lastTotal)) state.lastTotal = readRawUsage(parsed.lastTotal);
-    return state;
-  } catch {
-    return emptyState();
-  }
-}
-function isSubagentSource(payload) {
-  const source = payload.source;
-  if (isRecord2(source)) {
-    if (source.subagent !== void 0 && source.subagent !== null) {
-      return source.subagent !== false;
-    }
-    return false;
-  }
-  if (typeof source === "string") return source === "subagent";
-  return stringValue(payload.thread_source) === "subagent";
-}
-function applySessionMeta(state, payload, filePath) {
-  if (state.hasSessionMeta) return;
-  state.hasSessionMeta = true;
-  const sessionId = stringValue(payload.session_id).trim();
-  const ownId = stringValue(payload.id).trim();
-  const subagent = isSubagentSource(payload);
-  state.sessionId = subagent ? ownId || sessionId || fileUuid(filePath) : sessionId || ownId || fileUuid(filePath);
-  const agentRole = stringValue(payload.agent_role).trim();
-  state.agent = subagent ? agentRole || "subagent" : "main";
-  const cwd = stringValue(payload.cwd);
-  if (cwd) state.cwd = cwd;
-  const provider = stringValue(payload.model_provider);
-  if (provider) state.provider = provider;
-  const model = stringValue(payload.model);
-  if (model) state.model = model;
-}
-function applyTurnContext(state, payload) {
-  const model = stringValue(payload.model).trim();
-  if (model) state.model = model;
-  const cwd = stringValue(payload.cwd);
-  if (cwd) state.cwd = cwd;
-  const agentRole = stringValue(payload.agent_role).trim();
-  if (agentRole) state.agent = agentRole;
-}
-function handleLine(line, state, filePath, offsetAfter, ctx, events) {
-  const hasMeta = line.indexOf(SESSION_META_MARKER) !== -1;
-  const hasTurn = !hasMeta && line.indexOf(TURN_CONTEXT_MARKER) !== -1;
-  const hasTokenCount = !hasMeta && !hasTurn && line.indexOf(TOKEN_COUNT_MARKER) !== -1;
-  if (!hasMeta && !hasTurn && !hasTokenCount) return;
-  let parsed;
-  try {
-    parsed = JSON.parse(line.toString("utf8"));
-  } catch {
-    return;
-  }
-  if (!isRecord2(parsed)) return;
-  const payload = isRecord2(parsed.payload) ? parsed.payload : null;
-  if (!payload) return;
-  const type = stringValue(parsed.type);
-  if (hasMeta && type === "session_meta") {
-    applySessionMeta(state, payload, filePath);
-    return;
-  }
-  if (hasTurn && type === "turn_context") {
-    applyTurnContext(state, payload);
-    return;
-  }
-  if (!hasTokenCount || type !== "event_msg" || payload.type !== "token_count") return;
-  const info = isRecord2(payload.info) ? payload.info : null;
-  if (!info) return;
-  const lastUsage = isRecord2(info.last_token_usage) ? info.last_token_usage : null;
-  const totalUsage = isRecord2(info.total_token_usage) ? info.total_token_usage : null;
-  const totalRaw = totalUsage ? readRawUsage(totalUsage) : null;
-  let raw = lastUsage ? readRawUsage(lastUsage) : null;
-  if (!raw && totalRaw) {
-    raw = state.lastTotal ? subtractUsage(totalRaw, state.lastTotal) : totalRaw;
-  }
-  if (totalRaw) state.lastTotal = totalRaw;
-  if (!raw) return;
-  const counts = normalizeUsage(raw);
-  if (sumTokens(counts) <= 0) return;
-  const ts = parseTimestamp(parsed.timestamp);
-  if (ts === null) return;
-  const ordinal = Number(parsed.ordinal);
-  const ordinalKey = Number.isFinite(ordinal) ? String(Math.floor(ordinal)) : `offset${offsetAfter}`;
-  const sessionId = state.sessionId || fileUuid(filePath);
-  events.push(
-    buildUsageEvent(
-      {
-        id: `codex:${sessionId}:${ordinalKey}`,
-        source: "codex",
-        sessionId,
-        ts,
-        model: state.model || "unknown",
-        provider: state.provider,
-        agent: state.agent,
-        cwd: state.cwd,
-        counts
-      },
-      ctx
-    )
-  );
-}
-async function scanCodexFile(input) {
-  const { file, ctx } = input;
-  const state = loadParserState(input.priorParserState);
-  const events = [];
-  const seen = /* @__PURE__ */ new Set();
-  const read = await readLinesFromOffset(file.path, {
-    start: startOffsetFor(file, input.prior),
-    maxBytes: input.maxBytes,
-    sizeHint: file.size,
-    onLine: (line, nextOffset) => {
-      const before = events.length;
-      handleLine(line, state, file.path, nextOffset, ctx, events);
-      if (events.length === before) return;
-      const event = events[events.length - 1];
-      if (!event) return;
-      if (seen.has(event.id)) events.pop();
-      else seen.add(event.id);
-    }
-  });
-  return {
-    events,
-    offset: read.nextOffset,
-    size: file.size,
-    mtimeMs: file.mtimeMs,
-    more: read.more,
-    parserState: JSON.stringify(state)
-  };
-}
-var codexSource = {
-  id: "codex",
-  mode: "append",
-  watchDir: (root) => path6.join(root, "sessions"),
-  match: (fileName) => fileName.startsWith("rollout-") && fileName.endsWith(".jsonl"),
-  parseFile: scanCodexFile
-};
-
-// apps/collector/src/sources/dsh.ts
-import path7 from "node:path";
+import { DatabaseSync as DatabaseSync3 } from "node:sqlite";
 
 // apps/collector/src/zstd.ts
 import { spawn } from "node:child_process";
@@ -3204,7 +3199,414 @@ async function decompressZstdFile(filePath, options = {}) {
   }
 }
 
+// apps/collector/src/sources/codex.ts
+var SESSION_META_MARKER = Buffer.from('"session_meta"');
+var TURN_CONTEXT_MARKER = Buffer.from('"turn_context"');
+var TOKEN_COUNT_MARKER = Buffer.from('"token_count"');
+var UUID_FILE_PATTERN = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl(?:\.zst)?$/i;
+var STATE_DB_PATTERN = /^state_(\d+)\.sqlite$/;
+var YEAR_DIR_RE = /^\d{4}$/;
+var TWO_DIGIT_DIR_RE = /^\d{2}$/;
+function emptyState() {
+  return {
+    version: 1,
+    sessionId: "",
+    cwd: "",
+    model: "",
+    provider: "",
+    agent: "main",
+    hasSessionMeta: false,
+    lastTotal: null
+  };
+}
+function readRawUsage(value) {
+  return {
+    input_tokens: nonNegativeInt(value.input_tokens),
+    cached_input_tokens: nonNegativeInt(value.cached_input_tokens),
+    cache_write_input_tokens: nonNegativeInt(value.cache_write_input_tokens),
+    output_tokens: nonNegativeInt(value.output_tokens),
+    reasoning_output_tokens: nonNegativeInt(value.reasoning_output_tokens),
+    total_tokens: nonNegativeInt(value.total_tokens)
+  };
+}
+function subtractUsage(total, previous) {
+  return {
+    input_tokens: Math.max(0, total.input_tokens - previous.input_tokens),
+    cached_input_tokens: Math.max(0, total.cached_input_tokens - previous.cached_input_tokens),
+    cache_write_input_tokens: Math.max(0, total.cache_write_input_tokens - previous.cache_write_input_tokens),
+    output_tokens: Math.max(0, total.output_tokens - previous.output_tokens),
+    reasoning_output_tokens: Math.max(0, total.reasoning_output_tokens - previous.reasoning_output_tokens),
+    total_tokens: Math.max(0, total.total_tokens - previous.total_tokens)
+  };
+}
+function isSameUsage(a, b) {
+  return a.input_tokens === b.input_tokens && a.cached_input_tokens === b.cached_input_tokens && a.cache_write_input_tokens === b.cache_write_input_tokens && a.output_tokens === b.output_tokens && a.reasoning_output_tokens === b.reasoning_output_tokens && a.total_tokens === b.total_tokens;
+}
+function normalizeUsage(raw) {
+  return {
+    inputTokens: Math.max(0, raw.input_tokens - raw.cached_input_tokens),
+    outputTokens: raw.output_tokens,
+    cacheReadTokens: raw.cached_input_tokens,
+    cacheWriteTokens: raw.cache_write_input_tokens,
+    reasoningTokens: raw.reasoning_output_tokens
+  };
+}
+function fileUuid(filePath) {
+  const base = path6.basename(filePath);
+  const match = UUID_FILE_PATTERN.exec(base);
+  if (match && match[1]) return match[1];
+  if (base.toLowerCase().endsWith(".jsonl.zst")) return base.slice(0, -".jsonl.zst".length);
+  return path6.basename(filePath, ".jsonl");
+}
+function isCodexRolloutFile(fileName) {
+  if (!fileName.startsWith("rollout-")) return false;
+  return fileName.endsWith(".jsonl") || fileName.endsWith(".jsonl.zst");
+}
+function isCompressedCodexFile(filePath) {
+  return filePath.toLowerCase().endsWith(".jsonl.zst");
+}
+function loadParserState(raw) {
+  if (!raw) return emptyState();
+  try {
+    const parsed = JSON.parse(raw);
+    if (!isRecord2(parsed)) return emptyState();
+    const state = emptyState();
+    state.sessionId = stringValue(parsed.sessionId);
+    state.cwd = stringValue(parsed.cwd);
+    state.model = stringValue(parsed.model);
+    state.provider = stringValue(parsed.provider);
+    state.agent = stringValue(parsed.agent) || "main";
+    state.hasSessionMeta = parsed.hasSessionMeta === true;
+    if (isRecord2(parsed.lastTotal)) state.lastTotal = readRawUsage(parsed.lastTotal);
+    return state;
+  } catch {
+    return emptyState();
+  }
+}
+function isSubagentSource(payload) {
+  const source = payload.source;
+  if (isRecord2(source)) {
+    if (source.subagent !== void 0 && source.subagent !== null) {
+      return source.subagent !== false;
+    }
+    return false;
+  }
+  if (typeof source === "string") return source === "subagent";
+  return stringValue(payload.thread_source) === "subagent";
+}
+function applySessionMeta(state, payload, filePath) {
+  if (state.hasSessionMeta) return;
+  state.hasSessionMeta = true;
+  const sessionId = stringValue(payload.session_id).trim();
+  const ownId = stringValue(payload.id).trim();
+  const subagent = isSubagentSource(payload);
+  state.sessionId = subagent ? ownId || sessionId || fileUuid(filePath) : sessionId || ownId || fileUuid(filePath);
+  const agentRole = stringValue(payload.agent_role).trim();
+  state.agent = subagent ? agentRole || "subagent" : "main";
+  const cwd = stringValue(payload.cwd);
+  if (cwd) state.cwd = cwd;
+  const provider = stringValue(payload.model_provider);
+  if (provider) state.provider = provider;
+  const model = stringValue(payload.model);
+  if (model) state.model = model;
+}
+function applyTurnContext(state, payload) {
+  const model = stringValue(payload.model).trim();
+  if (model) state.model = model;
+  const cwd = stringValue(payload.cwd);
+  if (cwd) state.cwd = cwd;
+  const agentRole = stringValue(payload.agent_role).trim();
+  if (agentRole) state.agent = agentRole;
+}
+function handleLine(line, state, filePath, offsetAfter, ctx, events) {
+  const hasMeta = line.indexOf(SESSION_META_MARKER) !== -1;
+  const hasTurn = !hasMeta && line.indexOf(TURN_CONTEXT_MARKER) !== -1;
+  const hasTokenCount = !hasMeta && !hasTurn && line.indexOf(TOKEN_COUNT_MARKER) !== -1;
+  if (!hasMeta && !hasTurn && !hasTokenCount) return;
+  let parsed;
+  try {
+    parsed = JSON.parse(line.toString("utf8"));
+  } catch {
+    return;
+  }
+  if (!isRecord2(parsed)) return;
+  const payload = isRecord2(parsed.payload) ? parsed.payload : null;
+  if (!payload) return;
+  const type = stringValue(parsed.type);
+  if (hasMeta && type === "session_meta") {
+    applySessionMeta(state, payload, filePath);
+    return;
+  }
+  if (hasTurn && type === "turn_context") {
+    applyTurnContext(state, payload);
+    return;
+  }
+  if (!hasTokenCount || type !== "event_msg" || payload.type !== "token_count") return;
+  const info = isRecord2(payload.info) ? payload.info : null;
+  if (!info) return;
+  const lastUsage = isRecord2(info.last_token_usage) ? info.last_token_usage : null;
+  const totalUsage = isRecord2(info.total_token_usage) ? info.total_token_usage : null;
+  const totalRaw = totalUsage ? readRawUsage(totalUsage) : null;
+  if (totalRaw && state.lastTotal && isSameUsage(totalRaw, state.lastTotal)) {
+    return;
+  }
+  let raw = lastUsage ? readRawUsage(lastUsage) : null;
+  if (!raw && totalRaw) {
+    raw = state.lastTotal ? subtractUsage(totalRaw, state.lastTotal) : totalRaw;
+  }
+  if (totalRaw) state.lastTotal = totalRaw;
+  if (!raw) return;
+  const counts = normalizeUsage(raw);
+  if (sumTokens(counts) <= 0) return;
+  const ts = parseTimestamp(parsed.timestamp);
+  if (ts === null) return;
+  const ordinal = Number(parsed.ordinal);
+  const ordinalKey = Number.isFinite(ordinal) ? String(Math.floor(ordinal)) : `offset${offsetAfter}`;
+  const sessionId = state.sessionId || fileUuid(filePath);
+  events.push(
+    buildUsageEvent(
+      {
+        id: `codex:${sessionId}:${ordinalKey}`,
+        source: "codex",
+        sessionId,
+        ts,
+        model: state.model || "unknown",
+        provider: state.provider,
+        agent: state.agent,
+        cwd: state.cwd,
+        counts
+      },
+      ctx
+    )
+  );
+}
+function parseLinesFromBuffer(data, onLine) {
+  let cursor = 0;
+  while (cursor < data.length) {
+    const newline = data.indexOf(10, cursor);
+    if (newline === -1) {
+      const tail = data.subarray(cursor);
+      if (tail.length > 0) onLine(tail, data.length);
+      break;
+    }
+    const line = data.subarray(cursor, newline);
+    const nextOffset = newline + 1;
+    onLine(line, nextOffset);
+    cursor = nextOffset;
+  }
+}
+async function scanCodexFile(input) {
+  const { file, ctx } = input;
+  if (isCompressedCodexFile(file.path)) {
+    const state2 = emptyState();
+    const events2 = [];
+    const seen2 = /* @__PURE__ */ new Set();
+    const decompressed = await decompressZstdFile(file.path);
+    parseLinesFromBuffer(decompressed.data, (line, nextOffset) => {
+      const before = events2.length;
+      handleLine(line, state2, file.path, nextOffset, ctx, events2);
+      if (events2.length === before) return;
+      const event = events2[events2.length - 1];
+      if (!event) return;
+      if (seen2.has(event.id)) events2.pop();
+      else seen2.add(event.id);
+    });
+    return {
+      events: events2,
+      offset: file.size,
+      size: file.size,
+      mtimeMs: file.mtimeMs,
+      more: false
+    };
+  }
+  const state = loadParserState(input.priorParserState);
+  const events = [];
+  const seen = /* @__PURE__ */ new Set();
+  const read = await readLinesFromOffset(file.path, {
+    start: startOffsetFor(file, input.prior),
+    maxBytes: input.maxBytes,
+    sizeHint: file.size,
+    onLine: (line, nextOffset) => {
+      const before = events.length;
+      handleLine(line, state, file.path, nextOffset, ctx, events);
+      if (events.length === before) return;
+      const event = events[events.length - 1];
+      if (!event) return;
+      if (seen.has(event.id)) events.pop();
+      else seen.add(event.id);
+    }
+  });
+  return {
+    events,
+    offset: read.nextOffset,
+    size: file.size,
+    mtimeMs: file.mtimeMs,
+    more: read.more,
+    parserState: JSON.stringify(state)
+  };
+}
+function canonicalKey2(target) {
+  try {
+    return realpathSync2(target);
+  } catch {
+    return path6.resolve(target);
+  }
+}
+async function locateLatestStateDb(codexRoot) {
+  let entries;
+  try {
+    entries = await fs3.readdir(codexRoot, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  let bestVersion = -1;
+  let bestPath = null;
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const match = STATE_DB_PATTERN.exec(entry.name);
+    if (!match || !match[1]) continue;
+    const ver = Number.parseInt(match[1], 10);
+    if (Number.isFinite(ver) && ver > bestVersion) {
+      bestVersion = ver;
+      bestPath = path6.join(codexRoot, entry.name);
+    }
+  }
+  return bestPath;
+}
+function resolveRolloutOnDisk(rawRolloutPath, codexRoot) {
+  const candidates = [rawRolloutPath];
+  if (rawRolloutPath.endsWith(".jsonl")) {
+    candidates.push(`${rawRolloutPath}.zst`);
+  }
+  const base = path6.basename(rawRolloutPath);
+  const archivedPath = path6.join(codexRoot, "archived_sessions", base);
+  candidates.push(archivedPath);
+  if (base.endsWith(".jsonl")) {
+    candidates.push(`${archivedPath}.zst`);
+  }
+  for (const candidate of candidates) {
+    if (existsSync3(candidate)) return candidate;
+  }
+  return null;
+}
+function queryStateDbRolloutPaths(stateDbPath, codexRoot, cutoffMs) {
+  let db = null;
+  try {
+    db = new DatabaseSync3(stateDbPath, { readOnly: true });
+    try {
+      db.exec("PRAGMA busy_timeout = 500;");
+      db.exec("PRAGMA query_only = ON;");
+    } catch {
+    }
+    const hasThreads = db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'threads' LIMIT 1").get();
+    if (!hasThreads?.ok) return null;
+    const cutoffSec = Math.floor(Math.max(0, cutoffMs) / 1e3);
+    const rows = db.prepare(
+      `SELECT rollout_path FROM threads
+         WHERE tokens_used > 0
+           AND rollout_path IS NOT NULL
+           AND rollout_path != ''
+           AND (
+             (updated_at_ms IS NOT NULL AND updated_at_ms >= ?)
+             OR (updated_at_ms IS NULL AND updated_at >= ?)
+           )`
+    ).all(Math.max(0, Math.floor(cutoffMs)), cutoffSec);
+    const paths = [];
+    for (const row of rows) {
+      if (typeof row.rollout_path !== "string" || row.rollout_path.length === 0) continue;
+      const resolved = resolveRolloutOnDisk(row.rollout_path, codexRoot);
+      if (resolved) paths.push(resolved);
+    }
+    return paths;
+  } catch {
+    return null;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+    }
+  }
+}
+async function walkCodexDir(rootDir, minCalendarDate, addCandidate) {
+  const stack = [{ dir: rootDir, depth: 0 }];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (!current) continue;
+    let entries;
+    try {
+      entries = await fs3.readdir(current.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const fullPath = path6.join(current.dir, entry.name);
+      if (entry.isDirectory()) {
+        if (current.depth >= 8) continue;
+        if (minCalendarDate !== null) {
+          if (current.depth === 0 && YEAR_DIR_RE.test(entry.name)) {
+            if (`${entry.name}-12-31` < minCalendarDate) continue;
+            stack.push({ dir: fullPath, depth: 1, year: entry.name });
+            continue;
+          }
+          if (current.depth === 1 && current.year && TWO_DIGIT_DIR_RE.test(entry.name)) {
+            if (`${current.year}-${entry.name}-31` < minCalendarDate) continue;
+            stack.push({ dir: fullPath, depth: 2, year: current.year, month: entry.name });
+            continue;
+          }
+          if (current.depth === 2 && current.year && current.month && TWO_DIGIT_DIR_RE.test(entry.name)) {
+            if (`${current.year}-${current.month}-${entry.name}` < minCalendarDate) continue;
+          }
+        }
+        stack.push({ dir: fullPath, depth: current.depth + 1 });
+        continue;
+      }
+      if (!entry.isFile() || !isCodexRolloutFile(entry.name)) continue;
+      await addCandidate(fullPath);
+    }
+  }
+}
+async function discoverCodexFiles(codexRoot, cutoffMs) {
+  const discovered = /* @__PURE__ */ new Map();
+  const addCandidate = async (filePath) => {
+    const key = canonicalKey2(filePath);
+    if (discovered.has(key)) return;
+    try {
+      const stat = await fs3.stat(filePath);
+      if (!stat.isFile()) return;
+      discovered.set(key, { path: filePath, size: stat.size, mtimeMs: Math.floor(stat.mtimeMs) });
+    } catch {
+    }
+  };
+  const stateDbPath = await locateLatestStateDb(codexRoot);
+  const indexedPaths = stateDbPath ? queryStateDbRolloutPaths(stateDbPath, codexRoot, cutoffMs) : null;
+  if (indexedPaths !== null) {
+    for (const filePath of indexedPaths) {
+      await addCandidate(filePath);
+    }
+  }
+  const minCalendarDate = indexedPaths !== null && cutoffMs > 0 ? new Date(Math.max(0, cutoffMs - 2 * 864e5)).toISOString().slice(0, 10) : null;
+  const sessionsDir = path6.join(codexRoot, "sessions");
+  if (existsSync3(sessionsDir)) {
+    await walkCodexDir(sessionsDir, minCalendarDate, addCandidate);
+  }
+  const archivedDir = path6.join(codexRoot, "archived_sessions");
+  if (existsSync3(archivedDir)) {
+    await walkCodexDir(archivedDir, null, addCandidate);
+  }
+  const out = [...discovered.values()];
+  out.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+  return out;
+}
+var codexSource = {
+  id: "codex",
+  mode: "append",
+  watchDir: (root) => path6.join(root, "sessions"),
+  match: isCodexRolloutFile,
+  parseFile: scanCodexFile
+};
+
 // apps/collector/src/sources/dsh.ts
+import path7 from "node:path";
 var DSH_SESSION_FILE = "session.v4.jsonl.zstd";
 function parseDshLines(text, fallbackSessionId, ctx) {
   const events = [];
@@ -3308,7 +3710,7 @@ var dshSource = {
 };
 
 // apps/collector/src/sources/opencode.ts
-import { DatabaseSync as DatabaseSync3 } from "node:sqlite";
+import { DatabaseSync as DatabaseSync4 } from "node:sqlite";
 var OPENCODE_OVERLAP_MS = 10 * 60 * 1e3;
 var MESSAGE_SELECT = "SELECT id, session_id, time_created, time_updated, data FROM message";
 function queryMessages(db, since) {
@@ -3385,7 +3787,7 @@ function parseMessageRow(row, ctx) {
 }
 var scanOpencodeDatabase = async (ctx, watermark) => {
   const since = Math.max(0, Math.floor(watermark) - OPENCODE_OVERLAP_MS);
-  const db = new DatabaseSync3(ctx.dbPath, { readOnly: true });
+  const db = new DatabaseSync4(ctx.dbPath, { readOnly: true });
   try {
     const rows = queryMessages(db, since);
     const events = [];
@@ -3435,7 +3837,7 @@ async function discoverFiles(dir, match) {
     if (!current) continue;
     let entries;
     try {
-      entries = await fs3.readdir(current.dir, { withFileTypes: true });
+      entries = await fs4.readdir(current.dir, { withFileTypes: true });
     } catch {
       continue;
     }
@@ -3447,7 +3849,7 @@ async function discoverFiles(dir, match) {
       }
       if (!entry.isFile() || !match(entry.name)) continue;
       try {
-        const stat = await fs3.stat(fullPath);
+        const stat = await fs4.stat(fullPath);
         files.push({ path: fullPath, size: stat.size, mtimeMs: Math.floor(stat.mtimeMs) });
       } catch {
       }
@@ -3513,7 +3915,13 @@ var Scanner = class {
   }
   /** Existing watch roots, exposed in the collector metadata for debugging. */
   watchRoots() {
-    const roots = sourceTargets(this.config.paths).filter((target) => target.id !== "antigravity" && existsSync3(target.watchPath)).map((target) => target.watchPath);
+    const roots = sourceTargets(this.config.paths).filter((target) => target.id !== "antigravity" && existsSync4(target.watchPath)).map((target) => target.watchPath);
+    if (this.config.sources.codex) {
+      const archivedCodex = path9.join(this.config.paths.codex, "archived_sessions");
+      if (existsSync4(archivedCodex) && !roots.includes(archivedCodex)) {
+        roots.push(archivedCodex);
+      }
+    }
     if (this.config.sources.antigravity) {
       for (const agyRoot of this.activeAntigravityRoots()) {
         if (!roots.includes(agyRoot)) roots.push(agyRoot);
@@ -3524,7 +3932,7 @@ var Scanner = class {
   activeAntigravityRoots() {
     const explicit = typeof this.config.raw.paths?.antigravity === "string" && this.config.raw.paths.antigravity.trim().length > 0;
     return resolveAntigravityRoots(this.config.paths.antigravity, explicit).filter(
-      (root) => existsSync3(path9.join(root, "conversations")) || existsSync3(path9.join(root, "brain")) || path9.basename(root) === "conversations"
+      (root) => existsSync4(path9.join(root, "conversations")) || existsSync4(path9.join(root, "brain")) || path9.basename(root) === "conversations"
     );
   }
   stats() {
@@ -3588,9 +3996,19 @@ var Scanner = class {
         sources.push(await this.scanAntigravity(ctx, cutoff));
       }
       const newEvents = sources.reduce((sum, source) => sum + source.newEvents, 0);
+      const updatedEvents = sources.reduce((sum, source) => sum + (source.updatedEvents ?? 0), 0);
       const pending = sources.some((source) => source.filesPending > 0);
       const bytesRead = sources.reduce((sum, source) => sum + source.bytesRead, 0);
-      return { startedAt, durationMs: Date.now() - startedAt, newEvents, pending, bytesRead, sources, busy: false };
+      return {
+        startedAt,
+        durationMs: Date.now() - startedAt,
+        newEvents,
+        updatedEvents,
+        pending,
+        bytesRead,
+        sources,
+        busy: false
+      };
     } finally {
       this.running = false;
     }
@@ -3625,7 +4043,7 @@ var Scanner = class {
     const candidateRoots = resolveAntigravityRoots(this.config.paths.antigravity, explicit);
     const { dbFiles, transcriptFiles } = await discoverAntigravityFiles(candidateRoots);
     const hasActiveSurface = dbFiles.length > 0 || transcriptFiles.length > 0 || candidateRoots.some(
-      (root) => existsSync3(path9.join(root, "conversations")) || existsSync3(path9.join(root, "brain"))
+      (root) => existsSync4(path9.join(root, "conversations")) || existsSync4(path9.join(root, "brain"))
     );
     if (!hasActiveSurface) {
       status.enabled = false;
@@ -3636,18 +4054,25 @@ var Scanner = class {
     const concurrency = this.options.concurrency ?? 4;
     const fileBudgetBytes = this.options.fileBudgetBytes ?? 64 * 1024 * 1024;
     let newEvents = 0;
+    let updatedEvents = 0;
     let filesScanned = 0;
     let filesPending = 0;
     let bytesRead = 0;
     let lastError = null;
     const recordEvents = (events) => {
-      const inserted = this.store.insertEvents(events);
+      const inserted = this.store.insertEvents(events, ctx.prices);
       if (inserted.inserted.length > 0) {
         this.aggregator.addMany(inserted.inserted);
         newEvents += inserted.inserted.length;
         const latest = inserted.inserted.reduce((max, event) => Math.max(max, event.ts), 0);
         status.events += inserted.inserted.length;
         status.lastEventAt = status.lastEventAt === null ? latest : Math.max(status.lastEventAt, latest);
+      }
+      if (inserted.updated.length > 0) {
+        for (const pair of inserted.updated) {
+          this.aggregator.update(pair.previous, pair.next);
+        }
+        updatedEvents += inserted.updated.length;
       }
     };
     const dbSessionsWithEvents = /* @__PURE__ */ new Set();
@@ -3736,6 +4161,7 @@ var Scanner = class {
       source: "antigravity",
       enabled: true,
       newEvents,
+      updatedEvents,
       filesScanned,
       filesPending,
       bytesRead,
@@ -3747,7 +4173,7 @@ var Scanner = class {
     const startedAt = Date.now();
     const status = this.statusFor("opencode");
     const watchPath = path9.join(this.config.paths.opencode, "opencode.db");
-    if (!existsSync3(watchPath)) {
+    if (!existsSync4(watchPath)) {
       status.enabled = false;
       status.error = null;
       return this.emptyStats("opencode");
@@ -3756,19 +4182,26 @@ var Scanner = class {
     const watermarkRaw = this.store.getKv("opencode.watermark");
     const watermark = watermarkRaw ? Number.parseInt(watermarkRaw, 10) : 0;
     let newEvents = 0;
+    let updatedEvents = 0;
     let error = null;
     try {
       const result = await opencodeDatabaseParser(
         { ...ctx, dbPath: watchPath },
         Number.isFinite(watermark) ? watermark : 0
       );
-      const inserted = this.store.insertEvents(result.events);
+      const inserted = this.store.insertEvents(result.events, ctx.prices);
       if (inserted.inserted.length > 0) {
         this.aggregator.addMany(inserted.inserted);
         newEvents = inserted.inserted.length;
         const latest = inserted.inserted.reduce((max, event) => Math.max(max, event.ts), 0);
         status.events += newEvents;
         status.lastEventAt = status.lastEventAt === null ? latest : Math.max(status.lastEventAt, latest);
+      }
+      if (inserted.updated.length > 0) {
+        for (const pair of inserted.updated) {
+          this.aggregator.update(pair.previous, pair.next);
+        }
+        updatedEvents = inserted.updated.length;
       }
       this.store.setKv("opencode.watermark", String(result.watermark));
       status.error = null;
@@ -3780,6 +4213,7 @@ var Scanner = class {
       source: "opencode",
       enabled: true,
       newEvents,
+      updatedEvents,
       filesScanned: 1,
       filesPending: 0,
       bytesRead: 0,
@@ -3792,18 +4226,20 @@ var Scanner = class {
     const status = this.statusFor(spec.id);
     const root = this.config.paths[spec.id];
     const watchPath = spec.watchDir(root);
-    if (!this.config.sources[spec.id] || !existsSync3(watchPath)) {
+    const hasCodexSurface = spec.id === "codex" && (existsSync4(watchPath) || existsSync4(path9.join(root, "archived_sessions")) || existsSync4(path9.join(root, "state_5.sqlite")));
+    if (!this.config.sources[spec.id] || !existsSync4(watchPath) && !hasCodexSurface) {
       status.enabled = false;
       status.error = null;
       return this.emptyStats(spec.id);
     }
     status.enabled = true;
-    const files = await discoverFiles(watchPath, spec.match);
+    const files = spec.id === "codex" ? await discoverCodexFiles(root, cutoff) : await discoverFiles(watchPath, spec.match);
     const jobs = [];
     for (const file of files) {
       const prior = this.store.getFileState(file.path);
       if (prior) {
-        const fullyConsumed = spec.mode === "append" ? prior.offset >= file.size : true;
+        const wholeFile = spec.mode !== "append" || spec.id === "codex" && isCompressedCodexFile(file.path);
+        const fullyConsumed = wholeFile ? true : prior.offset >= file.size;
         if (fullyConsumed && prior.mtimeMs === file.mtimeMs && prior.size === file.size) continue;
       } else if (file.mtimeMs < cutoff) {
         continue;
@@ -3813,6 +4249,7 @@ var Scanner = class {
     const concurrency = this.options.concurrency ?? 4;
     const fileBudgetBytes = this.options.fileBudgetBytes ?? 64 * 1024 * 1024;
     let newEvents = 0;
+    let updatedEvents = 0;
     let filesScanned = 0;
     let filesPending = 0;
     let bytesRead = 0;
@@ -3831,15 +4268,22 @@ var Scanner = class {
           maxBytes: fileBudgetBytes
         });
         const startOffset = effectivePrior?.offset ?? 0;
-        if (spec.mode === "append") bytesRead += Math.max(0, result.offset - startOffset);
+        const wholeFile = spec.mode !== "append" || spec.id === "codex" && isCompressedCodexFile(job.file.path);
+        if (!wholeFile) bytesRead += Math.max(0, result.offset - startOffset);
         else bytesRead += job.file.size;
-        const inserted = this.store.insertEvents(result.events);
+        const inserted = this.store.insertEvents(result.events, ctx.prices);
         if (inserted.inserted.length > 0) {
           this.aggregator.addMany(inserted.inserted);
           newEvents += inserted.inserted.length;
           const latest = inserted.inserted.reduce((max, event) => Math.max(max, event.ts), 0);
           status.events += inserted.inserted.length;
           status.lastEventAt = status.lastEventAt === null ? latest : Math.max(status.lastEventAt, latest);
+        }
+        if (inserted.updated.length > 0) {
+          for (const pair of inserted.updated) {
+            this.aggregator.update(pair.previous, pair.next);
+          }
+          updatedEvents += inserted.updated.length;
         }
         this.store.setFileState(job.file.path, {
           offset: result.offset,
@@ -3862,6 +4306,7 @@ var Scanner = class {
       source: spec.id,
       enabled: true,
       newEvents,
+      updatedEvents,
       filesScanned,
       filesPending,
       bytesRead,
@@ -4967,20 +5412,23 @@ async function createCollectorServer(ctx, options) {
 
 // apps/collector/src/sync.ts
 import { randomBytes } from "node:crypto";
-import { existsSync as existsSync4, mkdirSync as mkdirSync2, readFileSync as readFileSync4, writeFileSync } from "node:fs";
+import { existsSync as existsSync5, mkdirSync as mkdirSync2, readFileSync as readFileSync4, writeFileSync } from "node:fs";
 import os2 from "node:os";
 import path10 from "node:path";
 
 // apps/collector/src/version.ts
 import { readFileSync as readFileSync3 } from "node:fs";
 function readVersion() {
+  if ("0.5.6".length > 0) {
+    return "0.5.6";
+  }
   try {
     const url = new URL("../package.json", import.meta.url);
     const parsed = JSON.parse(readFileSync3(url, "utf8"));
     if (typeof parsed.version === "string" && parsed.version.length > 0) return parsed.version;
   } catch {
   }
-  return "0.5.5";
+  return "0.5.6";
 }
 var VERSION = readVersion();
 
@@ -5190,7 +5638,7 @@ var CloudSync = class {
     const homeDir = path10.dirname(this.options.configPath);
     const deviceFile = path10.join(homeDir, "device.json");
     try {
-      if (existsSync4(deviceFile)) {
+      if (existsSync5(deviceFile)) {
         const parsed = JSON.parse(readFileSync4(deviceFile, "utf8"));
         if (typeof parsed.deviceId === "string" && parsed.deviceId.trim().length >= 3) {
           return {
@@ -5400,7 +5848,7 @@ async function runDaemon(config, store, parentPid) {
       const pass = await scanner.scanAll(source);
       if (pass.busy) return;
       logScanPass(pass, scanner.stats().events);
-      if (pass.newEvents > 0) cloud.onNewEvents();
+      if (pass.newEvents > 0 || (pass.updatedEvents ?? 0) > 0) cloud.onNewEvents();
       for (const sourceStat of pass.sources) {
         const previous = notifiedError.get(sourceStat.source) ?? null;
         if (sourceStat.error && sourceStat.error !== previous) {
@@ -5443,7 +5891,10 @@ async function runDaemon(config, store, parentPid) {
     if (watchdogTimer) clearInterval(watchdogTimer);
     cloud.stop();
     try {
-      await server.close();
+      await Promise.race([
+        server.close(),
+        new Promise((done) => setTimeout(done, 2e3).unref?.())
+      ]);
       const deadline = Date.now() + 3e3;
       while (scanner.isRunning && Date.now() < deadline && watchdogError === null) {
         await new Promise((done) => setTimeout(done, 25));
@@ -5454,7 +5905,14 @@ async function runDaemon(config, store, parentPid) {
   };
   return await new Promise((resolve) => {
     const onSignal = (signal, exitCode = 0) => {
-      void shutdown(signal).then(() => resolve(exitCode));
+      const forceExit = setTimeout(() => {
+        process.exit(exitCode);
+      }, 4e3);
+      forceExit.unref?.();
+      void shutdown(signal).then(
+        () => resolve(exitCode),
+        () => resolve(exitCode)
+      );
     };
     process.once("SIGINT", () => onSignal("SIGINT", 0));
     process.once("SIGTERM", () => onSignal("SIGTERM", 0));

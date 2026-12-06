@@ -1,7 +1,12 @@
 import { readFileSync } from 'node:fs';
 
-/** Package version, read from `apps/collector/package.json` with a hardcoded fallback. */
+declare const __TOKEN_ISLAND_BUNDLED_VERSION__: string | undefined;
+
+/** Package version, read from bundled define or `apps/collector/package.json` with a hardcoded fallback. */
 function readVersion(): string {
+  if (typeof __TOKEN_ISLAND_BUNDLED_VERSION__ === 'string' && __TOKEN_ISLAND_BUNDLED_VERSION__.length > 0) {
+    return __TOKEN_ISLAND_BUNDLED_VERSION__;
+  }
   try {
     const url = new URL('../package.json', import.meta.url);
     const parsed = JSON.parse(readFileSync(url, 'utf8')) as { version?: unknown };
@@ -9,7 +14,7 @@ function readVersion(): string {
   } catch {
     // Fall through to the static fallback: the collector must always start.
   }
-  return '0.5.5';
+  return '0.5.6';
 }
 
 export const VERSION: string = readVersion();
