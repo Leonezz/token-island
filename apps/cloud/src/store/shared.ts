@@ -110,7 +110,23 @@ export function serializeModels(day: CloudDay): string | null {
   if (!day.models) return null;
   const entries = Object.entries(day.models).filter(([, tokens]) => Number.isFinite(tokens) && tokens > 0);
   if (entries.length === 0) return null;
+  entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
   return JSON.stringify(Object.fromEntries(entries));
+}
+
+export function isSameDayPayload(existing: StoredDay, incoming: CloudDay): boolean {
+  return (
+    existing.inputTokens === incoming.inputTokens &&
+    existing.outputTokens === incoming.outputTokens &&
+    existing.cacheReadTokens === incoming.cacheReadTokens &&
+    existing.cacheWriteTokens === incoming.cacheWriteTokens &&
+    existing.reasoningTokens === incoming.reasoningTokens &&
+    existing.totalTokens === incoming.totalTokens &&
+    existing.unpricedTokens === incoming.unpricedTokens &&
+    existing.costUsd === incoming.costUsd &&
+    existing.messages === incoming.messages &&
+    serializeModels(existing) === serializeModels(incoming)
+  );
 }
 
 export function rowToUser(row: Record<string, unknown>): UserRecord {

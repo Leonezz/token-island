@@ -309,3 +309,127 @@ test('ingest persists meta.timezone so cross-midnight UTC+8 today stats match us
     await tzServer.cleanup();
   }
 });
+
+test('D1Store diff-upsert skips unchanged days and unchanged timezone writes', async () => {
+  const { D1Store } = await import('../src/store/d1-store.js');
+  const { DatabaseSync } = await import('node:sqlite');
+  const { readFileSync } = await import('node:fs');
+  const { resolve, dirname } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+
+  const sqlite = new DatabaseSync(':memory:');
+  const migrationsDir = resolve(dirname(fileURLToPath(import.meta.url)), '../migrations');
+  for (const file of ['0001_init.sql', '0002_multi_device_auth.sql']) {
+    const sql = readFileSync(resolve(migrationsDir, file), 'utf8').replaceAll('--> statement-breakpoint', '');
+    sqlite.exec(sql);
+  }
+
+  let runWrites = 0;
+  let batchWrites = 0;
+  const stmtMeta = new WeakMap<object, { query: string; params: unknown[] }>();
+
+  const wrapStmt = (query: string, params: unknown[] = []) => {
+    const stmt = {
+      bind(...values: unknown[]) {
+        return wrapStmt(query, values);
+      },
+      async first<T = Record<string, unknown>>(columnName?: string) {
+        const row = sqlite.prepare(query).get(...(params as [])) as Record<string, unknown> | undefined;
+        if (!row) return null;
+        return (columnName ? row[columnName] : row) as T;
+      },
+      async all<T = Record<string, unknown>>() {
+        return { success: true, results: sqlite.prepare(query).all(...(params as [])) as T[] };
+      },
+      async run() {
+        runWrites += 1;
+        const info = sqlite.prepare(query).run(...(params as []));
+        return { success: true, meta: { changes: Number(info.changes) } };
+      },
+    };
+    stmtMeta.set(stmt, { query, params });
+    return stmt;
+  };
+
+  const mockD1: import('../src/store/d1-store.js').D1Database = {
+    prepare(query: string) {
+      return wrapStmt(query);
+    },
+    async batch<T = Record<string, unknown>>(statements: import('../src/store/d1-store.js').D1PreparedStatement[]) {
+      batchWrites += statements.length;
+      return statements.map((s) => {
+        const meta = stmtMeta.get(s);
+        if (!meta) throw new Error('missing statement metadata');
+        const info = sqlite.prepare(meta.query).run(...(meta.params as []));
+        return { success: true, meta: { changes: Number(info.changes) } };
+      }) as import('../src/store/d1-store.js').D1Result<T>[];
+    },
+    async exec(query: string) {
+      sqlite.exec(query);
+      return { count: 0, duration: 0 };
+    },
+  };
+
+  const store = new D1Store(mockD1);
+  await store.createUser({
+    username: 'd1-diff',
+    displayName: 'D1 Diff',
+    apiKeyHash: 'hash_d1_diff',
+    now: 1_000,
+  });
+
+  const day1 = {
+    date: '2026-12-14',
+    inputTokens: 100,
+    outputTokens: 50,
+    cacheReadTokens: 200,
+    cacheWriteTokens: 0,
+    reasoningTokens: 10,
+    totalTokens: 350,
+    unpricedTokens: 0,
+    costUsd: 0.01,
+    messages: 2,
+    models: { 'claude-sonnet-4-6': 200, 'gpt-5.2-codex': 150 },
+  };
+  const day2 = {
+    date: '2026-12-15',
+    inputTokens: 300,
+    outputTokens: 100,
+    cacheReadTokens: 400,
+    cacheWriteTokens: 0,
+    reasoningTokens: 20,
+    totalTokens: 800,
+    unpricedTokens: 0,
+    costUsd: 0.02,
+    messages: 4,
+    models: { 'gemini-4-neon': 800 },
+  };
+
+  // First upsert: writes both days (device_days + days = 4 batch statements)
+  batchWrites = 0;
+  const r1 = await store.upsertDays('d1-diff', [day1, day2], 2_000, { deviceId: 'dev_1' });
+  assert.equal(r1.written, 2);
+  assert.equal(batchWrites, 4);
+
+  // Second upsert with identical values (and reversed model key order): 0 writes!
+  batchWrites = 0;
+  const day1Reordered = { ...day1, models: { 'gpt-5.2-codex': 150, 'claude-sonnet-4-6': 200 } };
+  const r2 = await store.upsertDays('d1-diff', [day1Reordered, day2], 3_000, { deviceId: 'dev_1' });
+  assert.equal(r2.written, 0);
+  assert.equal(batchWrites, 0);
+
+  // Update only day2: writes only day2 (device_days + days = 2 batch statements)
+  batchWrites = 0;
+  const day2Updated = { ...day2, inputTokens: 350, totalTokens: 850, messages: 5 };
+  const r3 = await store.upsertDays('d1-diff', [day1, day2Updated], 4_000, { deviceId: 'dev_1' });
+  assert.equal(r3.written, 1);
+  assert.equal(batchWrites, 2);
+
+  // Timezone write only happens when timezone changes
+  runWrites = 0;
+  await store.setUserTimezone('d1-diff', 'Asia/Singapore', 5_000);
+  assert.equal(runWrites, 1);
+  await store.setUserTimezone('d1-diff', 'Asia/Singapore', 6_000);
+  assert.equal(runWrites, 1);
+  sqlite.close();
+});

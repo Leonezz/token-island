@@ -297,3 +297,165 @@ test('sync: formats underlying error.cause code and message into lastError', asy
     cleanupDir(storeDir);
   }
 });
+
+test('sync: auto-sync sends only changed days and skips HTTP when unchanged, while syncNow sends all', async () => {
+  const stateDir = tempDir('ti-sync-inc-state-');
+  const storeDir = tempDir('ti-sync-inc-store-');
+  const requests: Array<{ body: { days: CloudDay[] } }> = [];
+  let nowMs = Date.parse('2026-11-24T12:00:00.000Z');
+  writeConfig(stateDir, {
+    enabled: true,
+    url: 'https://tokens.example.test',
+    apiKey: 'ti_test_key',
+    username: 'demo',
+    autoSync: true,
+    intervalMinutes: 15,
+  });
+  const config = loadConfig({ env: { TOKEN_ISLAND_HOME: stateDir }, homeDir: stateDir });
+  const store = new Store(path.join(storeDir, 'data.db'));
+  const aggregator = new EventAggregator({ timezone: 'UTC' });
+  aggregator.addMany(fixtureEvents());
+
+  const sync = new CloudSync({
+    configPath: config.configPath,
+    cloud: config.cloud,
+    store,
+    getDays: (): CloudDay[] => aggregator.cloudDays({ maxDays: 400 }),
+    timezone: () => 'UTC',
+    now: () => nowMs,
+    fetchImpl: async (_url, init) => {
+      requests.push({ body: JSON.parse(String(init?.body)) as { days: CloudDay[] } });
+      return new Response(JSON.stringify({ ok: true, username: 'demo' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    },
+  });
+
+  try {
+    // 1. First sync pushes both fixture days (2026-11-22 & 2026-11-23)
+    const first = await sync.syncNow();
+    assert.equal(first.ok, true);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0]?.body.days.length, 2);
+
+    // 2. Auto tick when nothing changed -> zero HTTP requests
+    (sync as unknown as { dirty: boolean }).dirty = true;
+    await (sync as unknown as { tick(): Promise<void> }).tick();
+    assert.equal(requests.length, 1);
+
+    // 3. Add a new event on 2026-11-23 -> auto tick sends ONLY 2026-11-23
+    aggregator.add(
+      makeEvent(
+        {
+          id: 'cloud:3',
+          source: 'codex',
+          sessionId: 's3',
+          messageId: 'm3',
+          ts: Date.parse('2026-11-23T11:00:00.000Z'),
+          model: 'gpt-5.2-codex',
+          provider: 'openai',
+          agent: 'main',
+          project: 'demo2',
+          cwd: '/tmp/demo2',
+          inputTokens: 50,
+          outputTokens: 10,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          costUsd: null,
+        },
+        'UTC',
+      ),
+    );
+    (sync as unknown as { dirty: boolean }).dirty = true;
+    nowMs += 60_000;
+    await (sync as unknown as { tick(): Promise<void> }).tick();
+    assert.equal(requests.length, 2);
+    assert.deepEqual(
+      requests[1]?.body.days.map((d) => d.date),
+      ['2026-11-23'],
+    );
+
+    // 4. Manual syncNow() still pushes all days
+    const manual = await sync.syncNow();
+    assert.equal(manual.ok, true);
+    assert.equal(requests.length, 3);
+    assert.equal(requests[2]?.body.days.length, 2);
+  } finally {
+    store.close();
+    cleanupDir(stateDir);
+    cleanupDir(storeDir);
+  }
+});
+
+test('sync: backs off after consecutive failures and resets on recovery', async () => {
+  const stateDir = tempDir('ti-sync-backoff-state-');
+  const storeDir = tempDir('ti-sync-backoff-store-');
+  let nowMs = 1_000_000;
+  let attempts = 0;
+  let shouldFail = true;
+
+  writeConfig(stateDir, {
+    enabled: true,
+    url: 'https://tokens.example.test',
+    apiKey: 'ti_test_key',
+    username: 'demo',
+    autoSync: true,
+    intervalMinutes: 1,
+  });
+  const config = loadConfig({ env: { TOKEN_ISLAND_HOME: stateDir }, homeDir: stateDir });
+  const store = new Store(path.join(storeDir, 'data.db'));
+  const aggregator = new EventAggregator({ timezone: 'UTC' });
+  aggregator.addMany(fixtureEvents());
+
+  const sync = new CloudSync({
+    configPath: config.configPath,
+    cloud: config.cloud,
+    store,
+    getDays: (): CloudDay[] => aggregator.cloudDays({ maxDays: 400 }),
+    timezone: () => 'UTC',
+    now: () => nowMs,
+    fetchImpl: async () => {
+      attempts += 1;
+      if (shouldFail) {
+        return new Response(JSON.stringify({ error: { code: 'storage_quota_exceeded', message: 'quota' } }), {
+          status: 503,
+        });
+      }
+      return new Response(JSON.stringify({ ok: true, username: 'demo' }), { status: 200 });
+    },
+  });
+
+  try {
+    // 1st failure -> sets nextRetryAt = now + 60s
+    const fail1 = await sync.syncNow();
+    assert.equal(fail1.ok, false);
+    assert.equal(attempts, 1);
+
+    // Tick 30s later -> skipped due to backoff
+    nowMs += 30_000;
+    await (sync as unknown as { tick(): Promise<void> }).tick();
+    assert.equal(attempts, 1);
+
+    // Tick past 60s -> retries and fails -> next backoff is 120s
+    nowMs += 35_000;
+    await (sync as unknown as { tick(): Promise<void> }).tick();
+    assert.equal(attempts, 2);
+
+    // Tick 90s later -> still backed off (needs 120s)
+    nowMs += 90_000;
+    await (sync as unknown as { tick(): Promise<void> }).tick();
+    assert.equal(attempts, 2);
+
+    // Recover after backoff expires
+    shouldFail = false;
+    nowMs += 35_000;
+    await (sync as unknown as { tick(): Promise<void> }).tick();
+    assert.equal(attempts, 3);
+    assert.equal(sync.status().lastError, null);
+  } finally {
+    store.close();
+    cleanupDir(stateDir);
+    cleanupDir(storeDir);
+  }
+});

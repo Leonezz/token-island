@@ -765,7 +765,15 @@ async function handleIngest(request: Request, env: AppEnv): Promise<Response> {
   if (ingestedTimezone && env.store.setUserTimezone) {
     await env.store.setUserTimezone(user.username, ingestedTimezone, now);
   }
-  await env.store.touchLastSync(user.username, now, device?.deviceId ?? null);
+  const prevSyncAt = device ? device.lastSyncAt : user.lastSyncAt;
+  const shouldTouchLastSync =
+    result.written > 0 ||
+    user.lastSyncAt === null ||
+    (device !== null && device.lastSyncAt === null) ||
+    now - (prevSyncAt ?? 0) >= 15 * 60_000;
+  if (shouldTouchLastSync) {
+    await env.store.touchLastSync(user.username, now, device?.deviceId ?? null);
+  }
 
   const dates = days.map((day) => day.date).sort();
   return jsonResponse(200, {
@@ -1048,6 +1056,23 @@ async function handleGet(request: Request, env: AppEnv, url: URL, path: string):
 // Router
 // ---------------------------------------------------------------------------
 
+const D1_QUOTA_RE = /exceeded.*(?:limit|quota)|rows written|D1_ERROR.*(?:quota|limit)|too many requests/i;
+
+function errorTextChain(error: unknown): string {
+  const parts: string[] = [];
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current !== undefined && current !== null; depth += 1) {
+    if (current instanceof Error) {
+      if (current.message) parts.push(`${current.name}: ${current.message}`);
+      current = (current as Error & { cause?: unknown }).cause;
+    } else {
+      parts.push(String(current));
+      break;
+    }
+  }
+  return parts.join(' | ');
+}
+
 function routeError(error: unknown): Response {
   if (error instanceof CloudValidationError) {
     const mapped = mapValidationError(error);
@@ -1056,7 +1081,25 @@ function routeError(error: unknown): Response {
   if (error instanceof HttpError) {
     return errorResponse(error.status, error.code, error.message, error.headers);
   }
-  console.error('[cloud] unhandled request error:', error);
+  const details =
+    error instanceof Error
+      ? {
+          name: error.name,
+          message: error.message,
+          cause: (error as Error & { cause?: unknown }).cause
+            ? String((error as Error & { cause?: unknown }).cause)
+            : undefined,
+          stack: error.stack,
+        }
+      : String(error);
+  console.error('[cloud] unhandled request error:', JSON.stringify(details));
+  if (D1_QUOTA_RE.test(errorTextChain(error))) {
+    return errorResponse(
+      503,
+      'storage_quota_exceeded',
+      'cloud database daily write quota exceeded; resets at 00:00 UTC',
+    );
+  }
   return errorResponse(500, 'internal_error', 'internal server error');
 }
 

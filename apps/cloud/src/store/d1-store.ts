@@ -10,6 +10,7 @@
 import type { CloudDay } from '@token-island/core';
 import { generateUserId, sanitizeDeviceId } from '../auth.js';
 import {
+  isSameDayPayload,
   rollupDeviceDayRows,
   rowToDay,
   rowToDevice,
@@ -236,6 +237,8 @@ export class D1Store implements CloudStore {
   }
 
   async setUserTimezone(username: string, timezone: string, now: number): Promise<void> {
+    const existing = await this.getUserTimezone(username);
+    if (existing === timezone) return;
     await this.db
       .prepare(
         `INSERT INTO meta (key, value, updated_at) VALUES (?, ?, ?)
@@ -256,7 +259,29 @@ export class D1Store implements CloudStore {
     }
     const effectiveDeviceId = sanitizeDeviceId(options.deviceId) ?? 'legacy';
 
-    const deviceStatements = days.map((day) =>
+    const byDate = new Map<string, CloudDay>();
+    for (const day of days) byDate.set(day.date, day);
+    const dedupedDays = [...byDate.values()];
+
+    const existingResult = await this.db
+      .prepare('SELECT * FROM device_days WHERE username = ? AND device_id = ?')
+      .bind(username, effectiveDeviceId)
+      .all();
+    const existingByDate = new Map<string, StoredDay>();
+    for (const row of existingResult.results ?? []) {
+      const parsed = rowToDay(row);
+      existingByDate.set(parsed.date, parsed);
+    }
+
+    const changedDays = dedupedDays.filter((day) => {
+      const prev = existingByDate.get(day.date);
+      return !prev || !isSameDayPayload(prev, day);
+    });
+    if (changedDays.length === 0) {
+      return { written: 0, ...(await this.getDayRange(username)) };
+    }
+
+    const deviceStatements = changedDays.map((day) =>
       this.db
         .prepare(UPSERT_DEVICE_DAY_SQL)
         .bind(
@@ -280,9 +305,9 @@ export class D1Store implements CloudStore {
       await this.db.batch(batch);
     }
 
-    const uniqueDates = [...new Set(days.map((d) => d.date))];
+    const changedDates = changedDays.map((d) => d.date);
     const allDeviceRows: Record<string, unknown>[] = [];
-    for (const dateChunk of chunk(uniqueDates, DATE_IN_CHUNK)) {
+    for (const dateChunk of chunk(changedDates, DATE_IN_CHUNK)) {
       const placeholders = dateChunk.map(() => '?').join(', ');
       const result = await this.db
         .prepare(`SELECT * FROM device_days WHERE username = ? AND date IN (${placeholders})`)
@@ -316,7 +341,7 @@ export class D1Store implements CloudStore {
     }
 
     const range = await this.getDayRange(username);
-    return { written: days.length, ...range };
+    return { written: changedDays.length, ...range };
   }
 
   async listDays(username: string): Promise<StoredDay[]> {

@@ -20,7 +20,53 @@ import { VERSION } from './version.js';
 const MAX_ERROR_LENGTH = 300;
 const DEBOUNCE_MS = 60_000;
 const STARTUP_RETRY_MS = 5_000;
+const MAX_BACKOFF_MS = 30 * 60_000;
 const REQUEST_TIMEOUT_MS = 30_000;
+const SYNCED_DAYS_KV_KEY = 'cloud.syncedDays';
+
+interface SyncedDaysCache {
+  target: string;
+  days: Record<string, string>;
+}
+
+function dayFingerprint(day: CloudDay): string {
+  const models = day.models
+    ? Object.entries(day.models)
+        .filter(([, tokens]) => Number.isFinite(tokens) && tokens > 0)
+        .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    : undefined;
+  return JSON.stringify([
+    day.inputTokens,
+    day.outputTokens,
+    day.cacheReadTokens,
+    day.cacheWriteTokens,
+    day.reasoningTokens,
+    day.totalTokens,
+    day.unpricedTokens,
+    Math.round(day.costUsd * 1e6) / 1e6,
+    day.messages,
+    models ?? null,
+  ]);
+}
+
+function parseSyncedDaysCache(raw: string | null): SyncedDaysCache | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const rec = parsed as Record<string, unknown>;
+    if (typeof rec.target !== 'string' || !rec.days || typeof rec.days !== 'object' || Array.isArray(rec.days)) {
+      return null;
+    }
+    const days: Record<string, string> = {};
+    for (const [date, fp] of Object.entries(rec.days as Record<string, unknown>)) {
+      if (typeof fp === 'string') days[date] = fp;
+    }
+    return { target: rec.target, days };
+  } catch {
+    return null;
+  }
+}
 
 export interface SyncKeyValueStore {
   getKv(key: string): string | null;
@@ -89,6 +135,8 @@ export class CloudSync {
   private intervalTimer: NodeJS.Timeout | null = null;
   private debounceTimer: NodeJS.Timeout | null = null;
   private intervalMs = 0;
+  private consecutiveFailures = 0;
+  private nextRetryAt = 0;
 
   constructor(private readonly options: CloudSyncOptions) {
     this.cloud = options.cloud;
@@ -128,10 +176,12 @@ export class CloudSync {
     this.reload();
     if (!this.isEnabled() || !this.cloud.autoSync) return;
     if (this.debounceTimer) return;
+    const now = this.options.now ?? Date.now;
+    const delayMs = Math.max(DEBOUNCE_MS, this.nextRetryAt - now());
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = null;
       void this.performSync(false);
-    }, DEBOUNCE_MS);
+    }, delayMs);
     this.debounceTimer.unref?.();
   }
 
@@ -141,10 +191,12 @@ export class CloudSync {
     if (this.debounceTimer) clearTimeout(this.debounceTimer);
     this.debounceTimer = null;
     if (this.dirty && this.isEnabled() && this.cloud.autoSync) {
+      const now = this.options.now ?? Date.now;
+      const delayMs = Math.max(STARTUP_RETRY_MS, this.nextRetryAt - now());
       this.debounceTimer = setTimeout(() => {
         this.debounceTimer = null;
         void this.performSync(false);
-      }, STARTUP_RETRY_MS);
+      }, delayMs);
       this.debounceTimer.unref?.();
     }
   }
@@ -172,6 +224,8 @@ export class CloudSync {
     if (!this.isEnabled() || !this.cloud.autoSync) return;
     if (this.intervalMs !== Math.max(1, this.cloud.intervalMinutes) * 60_000) this.armInterval();
     if (!this.dirty) return;
+    const now = this.options.now ?? Date.now;
+    if (now() < this.nextRetryAt) return;
     await this.performSync(false);
   }
 
@@ -197,23 +251,41 @@ export class CloudSync {
     const now = this.options.now ?? Date.now;
     const fetchImpl = this.options.fetchImpl ?? fetch;
     try {
-      const days = this.options.getDays();
-      if (days.length === 0) {
+      const allDays = this.options.getDays();
+      if (allDays.length === 0) {
         this.dirty = false;
         return { ok: true, lastSyncAt: this.lastSyncAtValue, error: null, disabled: false };
       }
       const device = this.resolveDeviceIdentity();
       const endpoint = `${this.cloud.url.replace(/\/+$/, '')}/api/v1/ingest`;
+      const targetKey = `${endpoint}|${this.cloud.username}|${device.deviceId}`;
+      const cached = parseSyncedDaysCache(this.options.store.getKv(SYNCED_DAYS_KV_KEY));
+      const storedDays = cached && cached.target === targetKey ? cached.days : {};
+      const fingerprints = new Map<string, string>();
+      for (const day of allDays) {
+        fingerprints.set(day.date, dayFingerprint(day));
+      }
+
+      const daysToSend =
+        !manual && cached && cached.target === targetKey
+          ? allDays.filter((day) => fingerprints.get(day.date) !== storedDays[day.date])
+          : allDays;
+
+      if (!manual && daysToSend.length === 0) {
+        this.dirty = false;
+        return { ok: true, lastSyncAt: this.lastSyncAtValue, error: null, disabled: false };
+      }
+
       const body = {
         version: this.options.version ?? VERSION,
         client: 'collector',
         deviceId: device.deviceId,
         deviceName: device.deviceName,
         platform: device.platform,
-        days,
+        days: daysToSend,
         meta: {
           timezone: this.options.timezone(),
-          rangeStart: days[0]?.date ?? '',
+          rangeStart: daysToSend[0]?.date ?? '',
           ...(manual ? { manual: true } : {}),
         },
       };
@@ -244,12 +316,30 @@ export class CloudSync {
       this.lastSyncAtValue = now();
       this.lastErrorValue = null;
       this.dirty = false;
+      this.consecutiveFailures = 0;
+      this.nextRetryAt = 0;
       this.options.store.setKv('cloud.lastSyncAt', String(this.lastSyncAtValue));
       this.options.store.setKv('cloud.lastError', '');
+
+      const nextSyncedDays: Record<string, string> = {};
+      for (const day of allDays) {
+        const prevFp = storedDays[day.date];
+        if (prevFp !== undefined) nextSyncedDays[day.date] = prevFp;
+      }
+      for (const day of daysToSend) {
+        const fp = fingerprints.get(day.date);
+        if (fp !== undefined) nextSyncedDays[day.date] = fp;
+      }
+
       const username =
         typeof parsed.username === 'string' && parsed.username.length > 0
           ? parsed.username
           : this.cloud.username;
+      const finalTargetKey = `${endpoint}|${username}|${device.deviceId}`;
+      this.options.store.setKv(
+        SYNCED_DAYS_KV_KEY,
+        JSON.stringify({ target: finalTargetKey, days: nextSyncedDays }),
+      );
       if (username.length > 0) {
         this.cloud = { ...this.cloud, username };
         this.options.store.setKv('cloud.username', username);
@@ -258,6 +348,10 @@ export class CloudSync {
     } catch (caught) {
       const message = formatSyncError(caught);
       this.lastErrorValue = message;
+      this.dirty = true;
+      this.consecutiveFailures += 1;
+      const backoffMs = Math.min(MAX_BACKOFF_MS, DEBOUNCE_MS * 2 ** (this.consecutiveFailures - 1));
+      this.nextRetryAt = now() + backoffMs;
       this.options.store.setKv('cloud.lastError', message);
       return { ok: false, lastSyncAt: this.lastSyncAtValue, error: message, disabled: false };
     } finally {

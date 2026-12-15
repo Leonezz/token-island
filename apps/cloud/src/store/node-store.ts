@@ -13,6 +13,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { CloudDay } from '@token-island/core';
 import { generateUserId, sanitizeDeviceId } from '../auth.js';
 import {
+  isSameDayPayload,
   rollupDeviceDayRows,
   rowToDay,
   rowToDevice,
@@ -377,6 +378,8 @@ export class NodeStore implements CloudStore {
   }
 
   async setUserTimezone(username: string, timezone: string, now: number): Promise<void> {
+    const existing = await this.getUserTimezone(username);
+    if (existing === timezone) return;
     this.db
       .prepare(
         `INSERT INTO meta (key, value, updated_at) VALUES (?, ?, ?)
@@ -397,10 +400,31 @@ export class NodeStore implements CloudStore {
       return { written: 0, ...this.getDayRange(username) };
     }
     const effectiveDeviceId = sanitizeDeviceId(options.deviceId) ?? 'legacy';
-    const uniqueDates = [...new Set(days.map((d) => d.date))];
+    const byDate = new Map<string, CloudDay>();
+    for (const day of days) byDate.set(day.date, day);
+    const dedupedDays = [...byDate.values()];
+
+    const existingRows = this.db
+      .prepare('SELECT * FROM device_days WHERE username = ? AND device_id = ?')
+      .all(username, effectiveDeviceId) as Record<string, unknown>[];
+    const existingByDate = new Map<string, StoredDay>();
+    for (const row of existingRows) {
+      const parsed = rowToDay(row);
+      existingByDate.set(parsed.date, parsed);
+    }
+
+    const changedDays = dedupedDays.filter((day) => {
+      const prev = existingByDate.get(day.date);
+      return !prev || !isSameDayPayload(prev, day);
+    });
+    if (changedDays.length === 0) {
+      return { written: 0, ...this.getDayRange(username) };
+    }
+
+    const changedDates = changedDays.map((d) => d.date);
 
     this.transaction(() => {
-      for (const day of days) {
+      for (const day of changedDays) {
         this.upsertDeviceDayStmt.run(
           username,
           effectiveDeviceId,
@@ -419,10 +443,10 @@ export class NodeStore implements CloudStore {
         );
       }
 
-      const placeholders = uniqueDates.map(() => '?').join(', ');
+      const placeholders = changedDates.map(() => '?').join(', ');
       const deviceRows = this.db
         .prepare(`SELECT * FROM device_days WHERE username = ? AND date IN (${placeholders})`)
-        .all(username, ...uniqueDates) as Record<string, unknown>[];
+        .all(username, ...changedDates) as Record<string, unknown>[];
 
       const rolledUp = rollupDeviceDayRows(deviceRows);
       for (const day of rolledUp) {
@@ -445,7 +469,7 @@ export class NodeStore implements CloudStore {
     });
 
     const range = this.getDayRange(username);
-    return { written: days.length, ...range };
+    return { written: changedDays.length, ...range };
   }
 
   async listDays(username: string): Promise<StoredDay[]> {
