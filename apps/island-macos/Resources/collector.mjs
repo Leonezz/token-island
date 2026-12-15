@@ -5419,8 +5419,8 @@ import path10 from "node:path";
 // apps/collector/src/version.ts
 import { readFileSync as readFileSync3 } from "node:fs";
 function readVersion() {
-  if ("0.5.6".length > 0) {
-    return "0.5.6";
+  if ("0.5.7".length > 0) {
+    return "0.5.7";
   }
   try {
     const url = new URL("../package.json", import.meta.url);
@@ -5428,7 +5428,7 @@ function readVersion() {
     if (typeof parsed.version === "string" && parsed.version.length > 0) return parsed.version;
   } catch {
   }
-  return "0.5.6";
+  return "0.5.7";
 }
 var VERSION = readVersion();
 
@@ -5436,7 +5436,42 @@ var VERSION = readVersion();
 var MAX_ERROR_LENGTH2 = 300;
 var DEBOUNCE_MS = 6e4;
 var STARTUP_RETRY_MS = 5e3;
+var MAX_BACKOFF_MS = 30 * 6e4;
 var REQUEST_TIMEOUT_MS = 3e4;
+var SYNCED_DAYS_KV_KEY = "cloud.syncedDays";
+function dayFingerprint(day) {
+  const models = day.models ? Object.entries(day.models).filter(([, tokens]) => Number.isFinite(tokens) && tokens > 0).sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0) : void 0;
+  return JSON.stringify([
+    day.inputTokens,
+    day.outputTokens,
+    day.cacheReadTokens,
+    day.cacheWriteTokens,
+    day.reasoningTokens,
+    day.totalTokens,
+    day.unpricedTokens,
+    Math.round(day.costUsd * 1e6) / 1e6,
+    day.messages,
+    models ?? null
+  ]);
+}
+function parseSyncedDaysCache(raw) {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const rec = parsed;
+    if (typeof rec.target !== "string" || !rec.days || typeof rec.days !== "object" || Array.isArray(rec.days)) {
+      return null;
+    }
+    const days = {};
+    for (const [date, fp] of Object.entries(rec.days)) {
+      if (typeof fp === "string") days[date] = fp;
+    }
+    return { target: rec.target, days };
+  } catch {
+    return null;
+  }
+}
 function truncate(message) {
   return message.length > MAX_ERROR_LENGTH2 ? `${message.slice(0, MAX_ERROR_LENGTH2)}\u2026` : message;
 }
@@ -5480,6 +5515,8 @@ var CloudSync = class {
   intervalTimer = null;
   debounceTimer = null;
   intervalMs = 0;
+  consecutiveFailures = 0;
+  nextRetryAt = 0;
   /** Re-reads the cloud section from disk; keeps the previous config on read errors. */
   reload() {
     const { cloud, error } = readCloudSettings(this.options.configPath);
@@ -5506,10 +5543,12 @@ var CloudSync = class {
     this.reload();
     if (!this.isEnabled() || !this.cloud.autoSync) return;
     if (this.debounceTimer) return;
+    const now = this.options.now ?? Date.now;
+    const delayMs = Math.max(DEBOUNCE_MS, this.nextRetryAt - now());
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = null;
       void this.performSync(false);
-    }, DEBOUNCE_MS);
+    }, delayMs);
     this.debounceTimer.unref?.();
   }
   start() {
@@ -5518,10 +5557,12 @@ var CloudSync = class {
     if (this.debounceTimer) clearTimeout(this.debounceTimer);
     this.debounceTimer = null;
     if (this.dirty && this.isEnabled() && this.cloud.autoSync) {
+      const now = this.options.now ?? Date.now;
+      const delayMs = Math.max(STARTUP_RETRY_MS, this.nextRetryAt - now());
       this.debounceTimer = setTimeout(() => {
         this.debounceTimer = null;
         void this.performSync(false);
-      }, STARTUP_RETRY_MS);
+      }, delayMs);
       this.debounceTimer.unref?.();
     }
   }
@@ -5546,6 +5587,8 @@ var CloudSync = class {
     if (!this.isEnabled() || !this.cloud.autoSync) return;
     if (this.intervalMs !== Math.max(1, this.cloud.intervalMinutes) * 6e4) this.armInterval();
     if (!this.dirty) return;
+    const now = this.options.now ?? Date.now;
+    if (now() < this.nextRetryAt) return;
     await this.performSync(false);
   }
   /** Manual or forced sync (also used by `POST /api/cloud/sync`). */
@@ -5569,23 +5612,35 @@ var CloudSync = class {
     const now = this.options.now ?? Date.now;
     const fetchImpl = this.options.fetchImpl ?? fetch;
     try {
-      const days = this.options.getDays();
-      if (days.length === 0) {
+      const allDays = this.options.getDays();
+      if (allDays.length === 0) {
         this.dirty = false;
         return { ok: true, lastSyncAt: this.lastSyncAtValue, error: null, disabled: false };
       }
       const device = this.resolveDeviceIdentity();
       const endpoint = `${this.cloud.url.replace(/\/+$/, "")}/api/v1/ingest`;
+      const targetKey = `${endpoint}|${this.cloud.username}|${device.deviceId}`;
+      const cached = parseSyncedDaysCache(this.options.store.getKv(SYNCED_DAYS_KV_KEY));
+      const storedDays = cached && cached.target === targetKey ? cached.days : {};
+      const fingerprints = /* @__PURE__ */ new Map();
+      for (const day of allDays) {
+        fingerprints.set(day.date, dayFingerprint(day));
+      }
+      const daysToSend = !manual && cached && cached.target === targetKey ? allDays.filter((day) => fingerprints.get(day.date) !== storedDays[day.date]) : allDays;
+      if (!manual && daysToSend.length === 0) {
+        this.dirty = false;
+        return { ok: true, lastSyncAt: this.lastSyncAtValue, error: null, disabled: false };
+      }
       const body = {
         version: this.options.version ?? VERSION,
         client: "collector",
         deviceId: device.deviceId,
         deviceName: device.deviceName,
         platform: device.platform,
-        days,
+        days: daysToSend,
         meta: {
           timezone: this.options.timezone(),
-          rangeStart: days[0]?.date ?? "",
+          rangeStart: daysToSend[0]?.date ?? "",
           ...manual ? { manual: true } : {}
         }
       };
@@ -5615,9 +5670,25 @@ var CloudSync = class {
       this.lastSyncAtValue = now();
       this.lastErrorValue = null;
       this.dirty = false;
+      this.consecutiveFailures = 0;
+      this.nextRetryAt = 0;
       this.options.store.setKv("cloud.lastSyncAt", String(this.lastSyncAtValue));
       this.options.store.setKv("cloud.lastError", "");
+      const nextSyncedDays = {};
+      for (const day of allDays) {
+        const prevFp = storedDays[day.date];
+        if (prevFp !== void 0) nextSyncedDays[day.date] = prevFp;
+      }
+      for (const day of daysToSend) {
+        const fp = fingerprints.get(day.date);
+        if (fp !== void 0) nextSyncedDays[day.date] = fp;
+      }
       const username = typeof parsed.username === "string" && parsed.username.length > 0 ? parsed.username : this.cloud.username;
+      const finalTargetKey = `${endpoint}|${username}|${device.deviceId}`;
+      this.options.store.setKv(
+        SYNCED_DAYS_KV_KEY,
+        JSON.stringify({ target: finalTargetKey, days: nextSyncedDays })
+      );
       if (username.length > 0) {
         this.cloud = { ...this.cloud, username };
         this.options.store.setKv("cloud.username", username);
@@ -5626,6 +5697,10 @@ var CloudSync = class {
     } catch (caught) {
       const message = formatSyncError(caught);
       this.lastErrorValue = message;
+      this.dirty = true;
+      this.consecutiveFailures += 1;
+      const backoffMs = Math.min(MAX_BACKOFF_MS, DEBOUNCE_MS * 2 ** (this.consecutiveFailures - 1));
+      this.nextRetryAt = now() + backoffMs;
       this.options.store.setKv("cloud.lastError", message);
       return { ok: false, lastSyncAt: this.lastSyncAtValue, error: message, disabled: false };
     } finally {
