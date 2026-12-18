@@ -12,6 +12,7 @@ import type { AddressInfo } from 'node:net';
 import type {
   CloudSyncStatus,
   CollectorMeta,
+  QuotaSnapshot,
   Range,
   SourceStatus,
   Summary,
@@ -19,10 +20,12 @@ import type {
 import { RANGES } from '@token-island/core';
 import type { EventAggregator } from '@token-island/core';
 import { renderCollectorDashboardHtml } from './dashboard.js';
+import { normalizeQuotaInput } from './quotas.js';
 import type { CollectorSourceId } from './sources/types.js';
 import type { SyncResult } from './sync.js';
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_QUOTA_BODY_BYTES = 64 * 1024;
 const DEFAULT_DAILY_DAYS = 14;
 const IMPLEMENTED_SOURCES: CollectorSourceId[] = ['claude', 'codex', 'opencode', 'dsh', 'antigravity'];
 
@@ -39,6 +42,10 @@ export interface CollectorServerContext {
   watchRoots: () => string[];
   cloudStatus: () => CloudSyncStatus;
   stats: () => { events: number; lastEventAt: number | null };
+  /** Current official agent quota snapshots, if available. */
+  quotas?: () => QuotaSnapshot[];
+  /** Persist a pushed official agent quota snapshot (absent in demo mode). */
+  recordQuota?: (snapshot: QuotaSnapshot) => boolean;
   /** Kicks off a background rescan; never awaited by the HTTP handler. */
   scan: (source?: CollectorSourceId) => void;
   /** Manual cloud sync trigger; null in demo mode. */
@@ -133,12 +140,54 @@ function collectorMeta(ctx: CollectorServerContext, now: number): CollectorMeta 
 function buildSummary(ctx: CollectorServerContext, url: URL, now: number): Summary {
   const range = parseRange(url);
   const dailyDays = parseDailyDays(url);
+  const quotas = ctx.quotas ? ctx.quotas() : [];
   return ctx.aggregator.finalize({
     range,
     dailyDays,
     now,
     liveWindowMs: ctx.liveWindowMs,
     collector: collectorMeta(ctx, now),
+    ...(quotas.length > 0 ? { quotas } : {}),
+  });
+}
+
+async function readJsonBody(request: IncomingMessage, maxBytes: number): Promise<unknown> {
+  return await new Promise<unknown>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    const fail = (error: Error): void => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    };
+    request.on('data', (chunk: Buffer) => {
+      if (settled) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        request.destroy();
+        fail(new HttpError(413, 'payload_too_large', `body must be at most ${maxBytes} bytes`));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    request.on('end', () => {
+      if (settled) return;
+      settled = true;
+      const text = Buffer.concat(chunks).toString('utf8').trim();
+      if (text.length === 0) {
+        reject(new HttpError(400, 'invalid_json', 'request body must not be empty'));
+        return;
+      }
+      try {
+        resolve(JSON.parse(text));
+      } catch {
+        reject(new HttpError(400, 'invalid_json', 'request body must be valid JSON'));
+      }
+    });
+    request.on('error', (error) => {
+      fail(new HttpError(400, 'invalid_body', error.message));
+    });
   });
 }
 
@@ -171,7 +220,6 @@ async function handleRequest(
       sendError(response, 413, 'payload_too_large', `body must be at most ${MAX_BODY_BYTES} bytes`);
       return;
     }
-    request.resume();
   }
 
   const pathname = url.pathname;
@@ -232,8 +280,31 @@ async function handleRequest(
     return;
   }
 
+  if (pathname === '/api/quotas') {
+    if (method !== 'GET') return methodNotAllowed(response, 'GET');
+    sendJson(response, 200, { quotas: ctx.quotas ? ctx.quotas() : [] });
+    return;
+  }
+
+  if (pathname === '/api/quota') {
+    if (method !== 'POST') return methodNotAllowed(response, 'POST');
+    const body = await readJsonBody(request, MAX_QUOTA_BODY_BYTES);
+    const quota = normalizeQuotaInput(body, nowFn());
+    if (!quota) {
+      throw new HttpError(400, 'invalid_quota', 'payload must contain valid official rate-limit or quota windows');
+    }
+    if (!ctx.recordQuota) {
+      sendJson(response, 200, { ok: false, disabled: true, quota });
+      return;
+    }
+    const stored = ctx.recordQuota(quota);
+    sendJson(response, 200, { ok: true, updated: stored, quota });
+    return;
+  }
+
   if (pathname === '/api/cloud/sync') {
     if (method !== 'POST') return methodNotAllowed(response, 'POST');
+    request.resume();
     if (!ctx.sync) {
       sendJson(response, 200, {
         ok: false,
@@ -265,6 +336,7 @@ async function handleRequest(
 
   if (pathname === '/api/rescan') {
     if (method !== 'POST') return methodNotAllowed(response, 'POST');
+    request.resume();
     const source = url.searchParams.get('source');
     if (source !== null && !IMPLEMENTED_SOURCES.includes(source as CollectorSourceId)) {
       throw new HttpError(
@@ -290,12 +362,14 @@ async function handleRequest(
     });
     const push = (): void => {
       try {
+        const quotas = ctx.quotas ? ctx.quotas() : [];
         const summary = ctx.aggregator.finalize({
           range,
           dailyDays: days,
           now: nowFn(),
           liveWindowMs: ctx.liveWindowMs,
           collector: collectorMeta(ctx, nowFn()),
+          ...(quotas.length > 0 ? { quotas } : {}),
         });
         response.write(`event: summary\ndata: ${JSON.stringify(summary)}\n\n`);
       } catch {

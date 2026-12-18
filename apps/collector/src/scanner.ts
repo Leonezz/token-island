@@ -13,8 +13,10 @@ import type { EventAggregator, SourceId, SourceStatus, UsageEvent } from '@token
 import { SOURCE_IDS } from '@token-island/core';
 import type { LoadedConfig } from './config.js';
 import type { Store } from './db.js';
+import { scanQuotaDropDir } from './quotas.js';
 import {
   JSONL_SOURCES,
+  bootstrapCodexQuotas,
   discoverAntigravityFiles,
   discoverCodexFiles,
   isCompressedCodexFile,
@@ -125,6 +127,7 @@ async function runPool<T, R>(items: readonly T[], limit: number, worker: (item: 
 export class Scanner {
   private readonly statuses: Map<SourceId, SourceStatus> = new Map();
   private running = false;
+  private codexQuotaBootstrapped = false;
 
   constructor(
     private readonly store: Store,
@@ -255,6 +258,15 @@ export class Scanner {
       if (!only || only === 'antigravity') {
         sources.push(await this.scanAntigravity(ctx, cutoff));
       }
+      if ((!only || only === 'codex') && this.config.sources.codex && !this.codexQuotaBootstrapped) {
+        this.codexQuotaBootstrapped = true;
+        const hasCodexQuota = this.store.listQuotas().some((q) => q.source === 'codex');
+        if (!hasCodexQuota) {
+          const seeded = await bootstrapCodexQuotas(this.config.paths.codex);
+          if (seeded.length > 0) this.store.upsertQuotas(seeded);
+        }
+      }
+      await scanQuotaDropDir(path.join(this.config.home, 'quotas'), this.store);
       const newEvents = sources.reduce((sum, source) => sum + source.newEvents, 0);
       const updatedEvents = sources.reduce((sum, source) => sum + (source.updatedEvents ?? 0), 0);
       const pending = sources.some((source) => source.filesPending > 0);
@@ -428,6 +440,9 @@ export class Scanner {
         if (result.parserState !== undefined && result.parserState !== null) {
           this.store.setKv(parserStateKey, result.parserState);
         }
+        if (result.quotas && result.quotas.length > 0) {
+          this.store.upsertQuotas(result.quotas);
+        }
         if (result.more) filesPending += 1;
         filesScanned += 1;
       } catch (caught) {
@@ -590,6 +605,9 @@ export class Scanner {
         });
         if (result.parserState !== undefined && result.parserState !== null) {
           this.store.setKv(parserStateKey, result.parserState);
+        }
+        if (result.quotas && result.quotas.length > 0) {
+          this.store.upsertQuotas(result.quotas);
         }
         if (result.more) filesPending += 1;
         if (result.warning) lastError = result.warning;

@@ -14,7 +14,7 @@ import {
   summarizeEvents,
 } from './aggregate.js';
 import { estimateCostUsd } from './pricing.js';
-import type { CloudDay, SourceId, Summary, UsageEvent } from './types.js';
+import type { CloudDay, QuotaSnapshot, SourceId, Summary, UsageEvent } from './types.js';
 
 export interface DemoOptions {
   /** Length of the generated history, in days. Default 120. */
@@ -366,6 +366,66 @@ export interface DemoSummaryOptions extends DemoOptions {
   dailyDays?: number;
 }
 
+/** Deterministic demo official agent quotas for `--demo` and headless snapshots. */
+export function generateDemoQuotas(now = Date.now()): QuotaSnapshot[] {
+  return [
+    {
+      id: 'codex:codex',
+      source: 'codex',
+      label: 'OpenAI Codex',
+      plan: 'pro',
+      windows: [
+        {
+          id: 'primary',
+          label: '5h',
+          usedPercent: 34,
+          windowMinutes: 300,
+          resetsAt: now + 2 * 3_600_000 + 42 * 60_000,
+        },
+        {
+          id: 'secondary',
+          label: '7d',
+          usedPercent: 72,
+          windowMinutes: 10_080,
+          resetsAt: now + 3 * 86_400_000 + 5 * 3_600_000,
+        },
+      ],
+      credits: {
+        hasCredits: true,
+        unlimited: false,
+        balance: 128.5,
+      },
+      limitReached: null,
+      updatedAt: now - 45_000,
+    },
+    {
+      id: 'claude:default',
+      source: 'claude',
+      label: 'Claude Code',
+      plan: null,
+      windows: [
+        {
+          id: 'five_hour',
+          label: '5h',
+          usedPercent: 48,
+          windowMinutes: 300,
+          resetsAt: now + 1 * 3_600_000 + 18 * 60_000,
+        },
+        {
+          id: 'seven_day',
+          label: '7d',
+          usedPercent: 26,
+          windowMinutes: 10_080,
+          resetsAt: now + 4 * 86_400_000 + 11 * 3_600_000,
+        },
+      ],
+      credits: null,
+      limitReached: null,
+      updatedAt: now - 120_000,
+    },
+  ];
+}
+
 /** Summary shaped exactly like the collector's `/api/summary` response. */
 export function generateDemoSummary(options: DemoSummaryOptions = {}): Summary {
   const now = options.now ?? Date.now();
@@ -375,6 +435,7 @@ export function generateDemoSummary(options: DemoSummaryOptions = {}): Summary {
     now,
     timezone: options.timezone,
     dailyDays: options.dailyDays ?? 14,
+    quotas: generateDemoQuotas(now),
     collector: {
       version: '0.4.0-demo',
       uptimeSec: 3_725,

@@ -1,6 +1,6 @@
 /** Shared contracts for the incremental source parsers. */
 
-import type { PriceOverride, SourceId, UsageEvent } from '@token-island/core';
+import type { PriceOverride, QuotaSnapshot, SourceId, UsageEvent } from '@token-island/core';
 
 export type CollectorSourceId = 'claude' | 'codex' | 'opencode' | 'dsh' | 'antigravity';
 
@@ -47,6 +47,8 @@ export interface FileScanResult {
   warning?: string | null;
   /** Parser state to persist in the `kv` table (JSON string), if the source needs it. */
   parserState?: string | null;
+  /** Official quota snapshots observed while scanning this file. */
+  quotas?: QuotaSnapshot[];
 }
 
 export type FileParser = (input: FileScanInput) => Promise<FileScanResult>;

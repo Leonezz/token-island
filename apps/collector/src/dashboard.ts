@@ -363,6 +363,45 @@ export function renderCollectorDashboardHtml(options: { version: string; demo: b
       font-weight: 600;
       cursor: pointer;
     }
+    .quota-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 12px;
+      margin-top: 10px;
+    }
+    .quota-card {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .quota-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .quota-win {
+      margin-top: 8px;
+    }
+    .quota-win-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      margin-bottom: 4px;
+    }
+    .quota-track {
+      height: 7px;
+      background: var(--inset);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .quota-fill {
+      height: 100%;
+      border-radius: 999px;
+    }
   </style>
 </head>
 <body>
@@ -428,6 +467,14 @@ export function renderCollectorDashboardHtml(options: { version: string; demo: b
         <div class="kpi-val mono" id="kpiStreak">0d</div>
         <div class="kpi-sub" id="kpiLastActive">Local SQLite telemetry</div>
       </div>
+    </section>
+
+    <section class="card" id="quotasSection" style="display:none;margin-bottom:16px">
+      <div class="card-label" style="margin-bottom:2px">
+        <span>Official Agent Quotas <span style="font-weight:400;color:var(--ink-faint)">(local-only)</span></span>
+        <span class="mono" id="quotasUpdated" style="color:var(--ink-faint)"></span>
+      </div>
+      <div class="quota-grid" id="quotasGrid"></div>
     </section>
 
     <section class="main-grid">
@@ -496,6 +543,37 @@ export function renderCollectorDashboardHtml(options: { version: string; demo: b
     document.documentElement.setAttribute('data-theme', state.theme);
 
     const SERIES = ['#10b981', '#38bdf8', '#f59e0b', '#fb7185', '#34d399', '#22d3ee'];
+    const SOURCE_COLOR = {
+      claude: '#D97757',
+      codex: '#10A37F',
+      opencode: '#6C7BFF',
+      dsh: '#4D6BFE',
+      antigravity: '#22D3EE',
+      gemini: '#4285F4',
+    };
+    function fmtQuotaPct(v) {
+      const n = Math.max(0, Math.min(100, Number(v || 0)));
+      return (Math.abs(n - Math.round(n)) < 0.05 ? String(Math.round(n)) : n.toFixed(1)) + '%';
+    }
+    function fmtCountdown(ts, now) {
+      if (!Number.isFinite(ts) || ts <= 0) return '';
+      const diff = ts - now;
+      if (diff <= 0) return 'now';
+      const mins = Math.floor(diff / 60000);
+      if (mins < 60) return 'in ' + Math.max(1, mins) + 'm';
+      const hrs = Math.floor(mins / 60);
+      if (hrs < 48) return 'in ' + hrs + 'h ' + (mins % 60) + 'm';
+      const days = Math.floor(hrs / 24);
+      return 'in ' + days + 'd ' + (hrs % 24) + 'h';
+    }
+    function fmtRelPast(ts, now) {
+      if (!Number.isFinite(ts) || ts <= 0) return '';
+      const diff = Math.max(0, now - ts);
+      if (diff < 60000) return 'just now';
+      if (diff < 3600000) return Math.floor(diff / 60000) + 'm ago';
+      if (diff < 86400000) return Math.floor(diff / 3600000) + 'h ago';
+      return Math.floor(diff / 86400000) + 'd ago';
+    }
 
     function fmtTokens(n) {
       if (!Number.isFinite(n)) return '—';
@@ -689,6 +767,50 @@ export function renderCollectorDashboardHtml(options: { version: string; demo: b
           '<span class="mono">' + fmtTokens(ls.totalTokens) + '</span>' +
           '</div>'
         )).join('');
+
+      // Official local agent quotas
+      const quotas = s.quotas || [];
+      const quotasSection = document.getElementById('quotasSection');
+      if (quotas.length === 0) {
+        quotasSection.style.display = 'none';
+      } else {
+        quotasSection.style.display = 'block';
+        const latestQuotaAt = Math.max(...quotas.map((q) => q.updatedAt || 0));
+        document.getElementById('quotasUpdated').textContent = latestQuotaAt > 0 ? ('Updated ' + fmtRelPast(latestQuotaAt, now)) : '';
+        document.getElementById('quotasGrid').innerHTML = quotas.map((q) => {
+          const dotColor = SOURCE_COLOR[q.source] || 'var(--blue)';
+          const planBadge = q.plan ? '<span class="pill mono">' + esc(String(q.plan).toUpperCase()) + '</span>' : '';
+          const winsHtml = (q.windows || []).map((w) => {
+            const pct = Math.max(0, Math.min(100, Number(w.usedPercent || 0)));
+            const barColor = pct >= 85 ? 'var(--red)' : pct >= 60 ? 'var(--amber)' : 'var(--teal)';
+            const resetStr = w.resetsAt ? ('resets ' + fmtCountdown(w.resetsAt, now)) : '';
+            return '<div class="quota-win">' +
+              '<div class="quota-win-row">' +
+              '<span class="mono" style="font-weight:600">' + esc(w.label || w.id) + ' <span style="color:var(--ink-faint);font-weight:400">' + esc(resetStr) + '</span></span>' +
+              '<span class="mono" style="font-weight:700;color:' + barColor + '">' + esc(fmtQuotaPct(pct)) + '</span>' +
+              '</div>' +
+              '<div class="quota-track"><div class="quota-fill" style="width:' + Math.max(2, Math.round(pct)) + '%;background:' + barColor + '"></div></div>' +
+              '</div>';
+          }).join('');
+          const creditsHtml = q.credits && (q.credits.unlimited || q.credits.balance !== null)
+            ? '<div class="mono" style="margin-top:9px;font-size:11.5px;color:var(--ink-dim)">Credits: ' +
+              (q.credits.unlimited ? 'Unlimited' : Number(q.credits.balance).toLocaleString('en-US', { maximumFractionDigits: 2 })) +
+              '</div>'
+            : '';
+          return '<div class="quota-card">' +
+            '<div class="quota-head">' +
+            '<div style="display:flex;align-items:center;gap:8px">' +
+            '<span class="dot" style="background:' + esc(dotColor) + '"></span>' +
+            '<strong>' + esc(q.label || q.source) + '</strong>' +
+            planBadge +
+            '</div>' +
+            '<span class="mono" style="font-size:11.5px;color:var(--ink-faint)">' + esc(fmtRelPast(q.updatedAt, now)) + '</span>' +
+            '</div>' +
+            winsHtml +
+            creditsHtml +
+            '</div>';
+        }).join('');
+      }
 
       // Collector sources
       const meta = s.collector || {};

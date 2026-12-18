@@ -269,6 +269,18 @@ enum SourceId: String, Codable {
         }
     }
 
+    var shortLabel: String {
+        switch self {
+        case .claude: return "Claude"
+        case .codex: return "Codex"
+        case .opencode: return "OpenCode"
+        case .dsh: return "DSH"
+        case .antigravity: return "AGY"
+        case .gemini: return "Gemini"
+        case .other: return "Other"
+        }
+    }
+
     var brandHex: String {
         switch self {
         case .claude: return "#D97757"
@@ -359,6 +371,99 @@ struct CollectorMeta: Codable {
     }
 }
 
+struct QuotaWindow: Codable, Identifiable {
+    var id: String = ""
+    var label: String = ""
+    var usedPercent: Double = 0
+    var windowMinutes: Int?
+    var resetsAt: Double?
+
+    init(
+        id: String = "",
+        label: String = "",
+        usedPercent: Double = 0,
+        windowMinutes: Int? = nil,
+        resetsAt: Double? = nil
+    ) {
+        self.id = id
+        self.label = label
+        self.usedPercent = usedPercent
+        self.windowMinutes = windowMinutes
+        self.resetsAt = resetsAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        label = try c.decodeIfPresent(String.self, forKey: .label) ?? id
+        usedPercent = try c.decodeIfPresent(Double.self, forKey: .usedPercent) ?? 0
+        windowMinutes = try c.decodeIfPresent(Int.self, forKey: .windowMinutes)
+        resetsAt = try c.decodeIfPresent(Double.self, forKey: .resetsAt)
+    }
+}
+
+struct QuotaCredits: Codable {
+    var hasCredits: Bool = false
+    var unlimited: Bool = false
+    var balance: Double?
+
+    init(hasCredits: Bool = false, unlimited: Bool = false, balance: Double? = nil) {
+        self.hasCredits = hasCredits
+        self.unlimited = unlimited
+        self.balance = balance
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        hasCredits = try c.decodeIfPresent(Bool.self, forKey: .hasCredits) ?? false
+        unlimited = try c.decodeIfPresent(Bool.self, forKey: .unlimited) ?? false
+        balance = try c.decodeIfPresent(Double.self, forKey: .balance)
+    }
+}
+
+struct QuotaSnapshot: Codable, Identifiable {
+    var id: String = ""
+    var source: SourceId = .other
+    var label: String = ""
+    var plan: String?
+    var windows: [QuotaWindow] = []
+    var credits: QuotaCredits?
+    var limitReached: String?
+    var updatedAt: Double = 0
+
+    init(
+        id: String = "",
+        source: SourceId = .other,
+        label: String = "",
+        plan: String? = nil,
+        windows: [QuotaWindow] = [],
+        credits: QuotaCredits? = nil,
+        limitReached: String? = nil,
+        updatedAt: Double = 0
+    ) {
+        self.id = id
+        self.source = source
+        self.label = label
+        self.plan = plan
+        self.windows = windows
+        self.credits = credits
+        self.limitReached = limitReached
+        self.updatedAt = updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        source = try c.decodeIfPresent(SourceId.self, forKey: .source) ?? .other
+        label = try c.decodeIfPresent(String.self, forKey: .label) ?? source.displayLabel
+        plan = try c.decodeIfPresent(String.self, forKey: .plan)
+        windows = try c.decodeIfPresent([QuotaWindow].self, forKey: .windows) ?? []
+        credits = try c.decodeIfPresent(QuotaCredits.self, forKey: .credits)
+        limitReached = try c.decodeIfPresent(String.self, forKey: .limitReached)
+        updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAt) ?? 0
+    }
+}
+
 struct Summary: Codable {
     var version: Int = 1
     var generatedAt: Double = 0
@@ -376,6 +481,7 @@ struct Summary: Codable {
     var lastEventAt: Double?
     var unpricedModels: [String] = []
     var collector: CollectorMeta = CollectorMeta()
+    var quotas: [QuotaSnapshot] = []
 
     init() {}
 
@@ -397,6 +503,7 @@ struct Summary: Codable {
         lastEventAt = try c.decodeIfPresent(Double.self, forKey: .lastEventAt)
         unpricedModels = try c.decodeIfPresent([String].self, forKey: .unpricedModels) ?? []
         collector = try c.decodeIfPresent(CollectorMeta.self, forKey: .collector) ?? CollectorMeta()
+        quotas = try c.decodeIfPresent([QuotaSnapshot].self, forKey: .quotas) ?? []
     }
 }
 

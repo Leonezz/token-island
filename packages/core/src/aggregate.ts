@@ -14,6 +14,7 @@ import type {
   DailyPoint,
   HourPoint,
   LiveSession,
+  QuotaSnapshot,
   Range,
   RawAggregates,
   SourceStatus,
@@ -306,6 +307,7 @@ export interface FinalizeOptions {
   liveWindowMs?: number;
   liveLimit?: number;
   collector?: Partial<CollectorMeta>;
+  quotas?: QuotaSnapshot[];
 }
 
 export interface AssembleOptions {
@@ -840,6 +842,7 @@ export class EventAggregator {
       lastEventAt: this.lastEventAt,
       unpricedModels,
       collector: options.collector,
+      ...(options.quotas && options.quotas.length > 0 ? { quotas: options.quotas } : {}),
     };
 
     return assembleSummary(raw, {
@@ -1013,6 +1016,7 @@ export function assembleSummary(raw: RawAggregates, options: AssembleOptions): S
     return found ?? zeroHourPoint(hour);
   });
 
+  const quotas = raw.quotas && raw.quotas.length > 0 ? raw.quotas : undefined;
   return {
     version: 1,
     generatedAt: now,
@@ -1030,6 +1034,7 @@ export function assembleSummary(raw: RawAggregates, options: AssembleOptions): S
     lastEventAt: raw.lastEventAt,
     unpricedModels: raw.unpricedModels.slice(0, 5),
     collector: mergeCollectorMeta(raw.collector),
+    ...(quotas ? { quotas } : {}),
   };
 }
 

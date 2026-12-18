@@ -15,6 +15,7 @@ import {
   formatPercent,
   formatTokens,
   generateDemoEvents,
+  generateDemoQuotas,
 } from '@token-island/core';
 import type { CloudSyncStatus, SourceStatus, Summary, UsageEvent } from '@token-island/core';
 import { loadConfig, type LoadedConfig } from './config.js';
@@ -166,10 +167,12 @@ async function runOnce(config: LoadedConfig, store: Store): Promise<number> {
     getDays: () => aggregator.cloudDays({ maxDays: 400 }),
     timezone: () => config.timezone,
   });
+  const quotas = store.listQuotas();
   const windowSummary = aggregator.finalize({
     range: config.backfillDays <= 7 ? '7d' : '30d',
     now: Date.now(),
     dailyDays: 30,
+    ...(quotas.length > 0 ? { quotas } : {}),
     collector: {
       version: VERSION,
       dbPath: config.dbPath,
@@ -182,6 +185,7 @@ async function runOnce(config: LoadedConfig, store: Store): Promise<number> {
     range: 'all',
     now: Date.now(),
     dailyDays: 30,
+    ...(quotas.length > 0 ? { quotas } : {}),
     collector: {
       version: VERSION,
       dbPath: config.dbPath,
@@ -194,6 +198,12 @@ async function runOnce(config: LoadedConfig, store: Store): Promise<number> {
   console.log(
     `scan: ${newEvents} new events in ${(elapsedMs / 1_000).toFixed(2)}s · ${total.events} events in db · ${passes.length} pass(es)`,
   );
+  if (quotas.length > 0) {
+    const quotaText = quotas
+      .map((q) => `${q.label} [${q.windows.map((w) => `${w.label}:${Math.round(w.usedPercent)}%`).join(', ')}]`)
+      .join(' · ');
+    console.log(`quotas: ${quotaText}`);
+  }
   if (passes.some((pass) => pass.pending)) {
     console.log('warning: scan budget reached before EOF; run again to finish the backfill');
   }
@@ -272,6 +282,8 @@ async function runDaemon(config: LoadedConfig, store: Store, parentPid?: number)
     watchRoots: () => scanner.watchRoots(),
     cloudStatus: () => cloud.status(),
     stats: () => scanner.stats(),
+    quotas: () => store.listQuotas(),
+    recordQuota: (snapshot) => store.upsertQuota(snapshot),
     scan: (source) => {
       void scanNow(source);
     },
@@ -412,6 +424,7 @@ async function runDemoServer(config: LoadedConfig): Promise<number> {
     watchRoots: () => watchRoots,
     cloudStatus: () => demoCloud,
     stats: () => ({ events: events.length, lastEventAt }),
+    quotas: () => generateDemoQuotas(Date.now()),
     scan: () => {
       // Demo mode has no on-disk sources to rescan.
     },

@@ -698,7 +698,8 @@ var EventAggregator = class {
       sessions: sessionUnion.size,
       lastEventAt: this.lastEventAt,
       unpricedModels,
-      collector: options.collector
+      collector: options.collector,
+      ...options.quotas && options.quotas.length > 0 ? { quotas: options.quotas } : {}
     };
     return assembleSummary(raw, {
       range: options.range,
@@ -839,6 +840,7 @@ function assembleSummary(raw, options) {
     const found = raw.hourly.find((h) => h.hour === hour);
     return found ?? zeroHourPoint(hour);
   });
+  const quotas = raw.quotas && raw.quotas.length > 0 ? raw.quotas : void 0;
   return {
     version: 1,
     generatedAt: now,
@@ -855,7 +857,8 @@ function assembleSummary(raw, options) {
     live: raw.live.slice(0, options.liveLimit ?? 6),
     lastEventAt: raw.lastEventAt,
     unpricedModels: raw.unpricedModels.slice(0, 5),
-    collector: mergeCollectorMeta(raw.collector)
+    collector: mergeCollectorMeta(raw.collector),
+    ...quotas ? { quotas } : {}
   };
 }
 var EMPTY_COLLECTOR = mergeCollectorMeta({ version: "core" });
@@ -1150,6 +1153,64 @@ function generateDemoEvents(options = {}) {
   }
   return events;
 }
+function generateDemoQuotas(now = Date.now()) {
+  return [
+    {
+      id: "codex:codex",
+      source: "codex",
+      label: "OpenAI Codex",
+      plan: "pro",
+      windows: [
+        {
+          id: "primary",
+          label: "5h",
+          usedPercent: 34,
+          windowMinutes: 300,
+          resetsAt: now + 2 * 36e5 + 42 * 6e4
+        },
+        {
+          id: "secondary",
+          label: "7d",
+          usedPercent: 72,
+          windowMinutes: 10080,
+          resetsAt: now + 3 * 864e5 + 5 * 36e5
+        }
+      ],
+      credits: {
+        hasCredits: true,
+        unlimited: false,
+        balance: 128.5
+      },
+      limitReached: null,
+      updatedAt: now - 45e3
+    },
+    {
+      id: "claude:default",
+      source: "claude",
+      label: "Claude Code",
+      plan: null,
+      windows: [
+        {
+          id: "five_hour",
+          label: "5h",
+          usedPercent: 48,
+          windowMinutes: 300,
+          resetsAt: now + 1 * 36e5 + 18 * 6e4
+        },
+        {
+          id: "seven_day",
+          label: "7d",
+          usedPercent: 26,
+          windowMinutes: 10080,
+          resetsAt: now + 4 * 864e5 + 11 * 36e5
+        }
+      ],
+      credits: null,
+      limitReached: null,
+      updatedAt: now - 12e4
+    }
+  ];
+}
 
 // packages/core/src/pixel.ts
 var PIXEL = {
@@ -1381,6 +1442,12 @@ CREATE TABLE IF NOT EXISTS file_state (
   updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS quota_snapshots (
+  id TEXT PRIMARY KEY,
+  source TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  payload TEXT NOT NULL
+);
 `;
 var INSERT_EVENT = `
 INSERT INTO events (
@@ -1573,6 +1640,57 @@ var Store = class {
   deleteKv(key) {
     this.db.prepare("DELETE FROM kv WHERE key = ?").run(key);
   }
+  /** Upserts a quota snapshot monotonically by `updatedAt` (latest observation wins). */
+  upsertQuota(snapshot) {
+    const existing = this.db.prepare("SELECT updated_at FROM quota_snapshots WHERE id = ?").get(snapshot.id);
+    const incomingTs = Math.max(0, Math.floor(snapshot.updatedAt));
+    if (existing && toNumber(existing.updated_at) > incomingTs) {
+      return false;
+    }
+    this.db.prepare(
+      `INSERT INTO quota_snapshots (id, source, updated_at, payload) VALUES (?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           source = excluded.source,
+           updated_at = excluded.updated_at,
+           payload = excluded.payload`
+    ).run(snapshot.id, snapshot.source, incomingTs, JSON.stringify(snapshot));
+    return true;
+  }
+  /** Batch monotonic upsert for quota snapshots. */
+  upsertQuotas(snapshots) {
+    if (snapshots.length === 0) return 0;
+    let written = 0;
+    this.db.exec("BEGIN");
+    try {
+      for (const snapshot of snapshots) {
+        if (this.upsertQuota(snapshot)) written += 1;
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+      }
+      throw error;
+    }
+    return written;
+  }
+  /** Lists persisted quota snapshots ordered by source and id. */
+  listQuotas() {
+    const rows = this.db.prepare("SELECT payload FROM quota_snapshots ORDER BY source ASC, id ASC").all();
+    const out = [];
+    for (const row of rows) {
+      if (typeof row.payload !== "string") continue;
+      try {
+        const parsed = JSON.parse(row.payload);
+        if (parsed && typeof parsed.id === "string" && Array.isArray(parsed.windows)) {
+          out.push(parsed);
+        }
+      } catch {
+      }
+    }
+    return out;
+  }
   /** Streams all persisted events in time order (used to warm the aggregator on boot). */
   *iterateEvents() {
     const statement = this.db.prepare("SELECT * FROM events ORDER BY ts");
@@ -1618,63 +1736,12 @@ var Store = class {
 };
 
 // apps/collector/src/scanner.ts
-import { existsSync as existsSync4, promises as fs4 } from "node:fs";
-import path9 from "node:path";
+import { existsSync as existsSync4, promises as fs5 } from "node:fs";
+import path10 from "node:path";
 
-// apps/collector/src/sources/index.ts
-import path8 from "node:path";
-
-// apps/collector/src/sources/antigravity.ts
-import { existsSync, promises as fs2, realpathSync, statSync } from "node:fs";
+// apps/collector/src/quotas.ts
+import { promises as fs2 } from "node:fs";
 import path4 from "node:path";
-import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
-
-// apps/collector/src/stream.ts
-import { createReadStream } from "node:fs";
-var NEWLINE = 10;
-var DEFAULT_CHUNK_SIZE = 1 << 20;
-async function readLinesFromOffset(filePath, options) {
-  const start = Math.max(0, Math.floor(options.start));
-  const maxBytes = options.maxBytes ?? Number.POSITIVE_INFINITY;
-  let offset = start;
-  let stopped = false;
-  const pending = [];
-  const stream = createReadStream(filePath, { start, highWaterMark: DEFAULT_CHUNK_SIZE });
-  try {
-    for await (const chunk of stream) {
-      const data = chunk;
-      let cursor = 0;
-      while (true) {
-        const newline = data.indexOf(NEWLINE, cursor);
-        if (newline === -1) {
-          if (cursor < data.length) pending.push(data.subarray(cursor));
-          break;
-        }
-        let line;
-        if (pending.length > 0) {
-          pending.push(data.subarray(cursor, newline));
-          line = Buffer.concat(pending);
-          pending.length = 0;
-        } else {
-          line = data.subarray(cursor, newline);
-        }
-        offset += line.length + 1;
-        options.onLine(line, offset);
-        cursor = newline + 1;
-        if (offset - start >= maxBytes) {
-          stopped = true;
-          break;
-        }
-      }
-      if (stopped) break;
-    }
-  } finally {
-    stream.destroy();
-  }
-  const size = options.sizeHint;
-  const more = stopped && (size === void 0 ? true : offset < size);
-  return { nextOffset: offset, more, bytesRead: offset - start };
-}
 
 // apps/collector/src/sources/util.ts
 import fs from "node:fs";
@@ -1857,6 +1924,277 @@ function startOffsetFor(file, prior) {
   if (!prior) return 0;
   if (file.size < prior.offset) return 0;
   return Math.max(0, prior.offset);
+}
+
+// apps/collector/src/quotas.ts
+var VALID_SOURCE_SET = new Set(SOURCE_IDS);
+function roundPercent(value) {
+  const clamped = Math.min(100, Math.max(0, value));
+  return Math.round(clamped * 10) / 10;
+}
+function parseFiniteNumber(value) {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed.length === 0) return null;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+function normalizeEpochMs(value) {
+  const numeric = parseFiniteNumber(value);
+  if (numeric !== null) {
+    if (numeric <= 0) return null;
+    return numeric < 1e12 ? Math.round(numeric * 1e3) : Math.round(numeric);
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed.length === 0) return null;
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+function formatQuotaWindowLabel(windowMinutes, fallback) {
+  if (typeof windowMinutes !== "number" || !Number.isFinite(windowMinutes) || windowMinutes <= 0) {
+    return fallback;
+  }
+  const mins = Math.round(windowMinutes);
+  if (mins >= 1440 && mins % 1440 === 0) return `${mins / 1440}d`;
+  if (mins >= 60 && mins % 60 === 0) return `${mins / 60}h`;
+  return `${mins}m`;
+}
+function parseCodexWindow(raw, id) {
+  if (!isRecord2(raw)) return null;
+  const pct = parseFiniteNumber(raw.used_percent ?? raw.used_percentage ?? raw.usedPercent);
+  if (pct === null) return null;
+  const rawMinutes = parseFiniteNumber(raw.window_minutes ?? raw.windowMinutes);
+  const windowMinutes = rawMinutes !== null && rawMinutes > 0 ? Math.round(rawMinutes) : null;
+  const resetsAt = normalizeEpochMs(raw.resets_at ?? raw.resetsAt);
+  return {
+    id,
+    label: formatQuotaWindowLabel(windowMinutes, id),
+    usedPercent: roundPercent(pct),
+    windowMinutes,
+    resetsAt
+  };
+}
+function parseCredits(raw) {
+  if (!isRecord2(raw)) return null;
+  const hasCredits = raw.has_credits === true || raw.hasCredits === true;
+  const unlimited = raw.unlimited === true;
+  const balance = parseFiniteNumber(raw.balance);
+  if (!hasCredits && !unlimited && balance === null) return null;
+  return {
+    hasCredits,
+    unlimited,
+    balance
+  };
+}
+function parseCodexRateLimits(raw, updatedAt) {
+  if (!isRecord2(raw)) return null;
+  const limitId = stringValue(raw.limit_id).trim() || "codex";
+  const limitName = stringValue(raw.limit_name).trim();
+  const windows = [];
+  const primary = parseCodexWindow(raw.primary, "primary");
+  if (primary) windows.push(primary);
+  const secondary = parseCodexWindow(raw.secondary, "secondary");
+  if (secondary) windows.push(secondary);
+  windows.sort((a, b) => (a.windowMinutes ?? Infinity) - (b.windowMinutes ?? Infinity));
+  const credits = parseCredits(raw.credits);
+  if (windows.length === 0 && credits === null) return null;
+  const planRaw = stringValue(raw.plan_type).trim();
+  const limitReachedRaw = stringValue(raw.rate_limit_reached_type).trim();
+  const defaultLabel = limitId === "codex" ? SOURCE_META.codex.label : `Codex (${limitId})`;
+  return {
+    id: `codex:${limitId}`,
+    source: "codex",
+    label: limitName || defaultLabel,
+    plan: planRaw || null,
+    windows,
+    credits,
+    limitReached: limitReachedRaw || null,
+    updatedAt: Math.max(0, Math.floor(updatedAt))
+  };
+}
+function claudeWindowMeta(key) {
+  if (key === "five_hour") return { label: "5h", windowMinutes: 300 };
+  if (key === "seven_day") return { label: "7d", windowMinutes: 10080 };
+  if (key === "seven_day_opus") return { label: "7d Opus", windowMinutes: 10080 };
+  if (key === "seven_day_sonnet") return { label: "7d Sonnet", windowMinutes: 10080 };
+  return { label: key.replace(/_/g, " "), windowMinutes: null };
+}
+function parseClaudeRateLimits(raw, updatedAt) {
+  const rl = isRecord2(raw.rate_limits) ? raw.rate_limits : null;
+  if (!rl) return null;
+  if ("primary" in rl || "secondary" in rl || "limit_id" in rl) {
+    return parseCodexRateLimits(rl, updatedAt);
+  }
+  const windows = [];
+  for (const [key, value] of Object.entries(rl)) {
+    if (!isRecord2(value)) continue;
+    const pct = parseFiniteNumber(value.used_percentage ?? value.used_percent ?? value.usedPercent);
+    if (pct === null) continue;
+    const meta = claudeWindowMeta(key);
+    const explicitMinutes = parseFiniteNumber(value.window_minutes ?? value.windowMinutes);
+    const windowMinutes = explicitMinutes !== null && explicitMinutes > 0 ? Math.round(explicitMinutes) : meta.windowMinutes;
+    const label2 = stringValue(value.label).trim() || formatQuotaWindowLabel(windowMinutes, meta.label);
+    windows.push({
+      id: key,
+      label: label2,
+      usedPercent: roundPercent(pct),
+      windowMinutes,
+      resetsAt: normalizeEpochMs(value.resets_at ?? value.resetsAt)
+    });
+  }
+  if (windows.length === 0) return null;
+  windows.sort((a, b) => (a.windowMinutes ?? Infinity) - (b.windowMinutes ?? Infinity));
+  const rawSource = stringValue(raw.source).trim();
+  const source = VALID_SOURCE_SET.has(rawSource) ? rawSource : "claude";
+  const id = stringValue(raw.id).trim() || `${source}:default`;
+  const label = stringValue(raw.label).trim() || SOURCE_META[source].label;
+  const plan = stringValue(raw.plan).trim() || null;
+  return {
+    id,
+    source,
+    label,
+    plan,
+    windows,
+    credits: parseCredits(raw.credits),
+    limitReached: stringValue(raw.limitReached ?? raw.limit_reached).trim() || null,
+    updatedAt: Math.max(0, Math.floor(updatedAt))
+  };
+}
+function parseCanonicalQuota(raw, updatedAt) {
+  const rawSource = stringValue(raw.source).trim();
+  if (!VALID_SOURCE_SET.has(rawSource)) return null;
+  const source = rawSource;
+  if (!Array.isArray(raw.windows)) return null;
+  const windows = [];
+  for (const item of raw.windows) {
+    if (!isRecord2(item)) continue;
+    const used = parseFiniteNumber(item.usedPercent ?? item.used_percent ?? item.used_percentage);
+    if (used === null) continue;
+    const id2 = stringValue(item.id).trim() || `w${windows.length + 1}`;
+    const rawMinutes = parseFiniteNumber(item.windowMinutes ?? item.window_minutes);
+    const windowMinutes = rawMinutes !== null && rawMinutes > 0 ? Math.round(rawMinutes) : null;
+    const label2 = stringValue(item.label).trim() || formatQuotaWindowLabel(windowMinutes, id2);
+    windows.push({
+      id: id2,
+      label: label2,
+      usedPercent: roundPercent(used),
+      windowMinutes,
+      resetsAt: normalizeEpochMs(item.resetsAt ?? item.resets_at)
+    });
+  }
+  const credits = parseCredits(raw.credits);
+  if (windows.length === 0 && credits === null) return null;
+  const id = stringValue(raw.id).trim() || `${source}:default`;
+  const label = stringValue(raw.label).trim() || SOURCE_META[source].label;
+  const plan = stringValue(raw.plan).trim() || null;
+  const limitReached = stringValue(raw.limitReached ?? raw.limit_reached).trim() || null;
+  return {
+    id,
+    source,
+    label,
+    plan,
+    windows,
+    credits,
+    limitReached,
+    updatedAt: Math.max(0, Math.floor(updatedAt))
+  };
+}
+function normalizeQuotaInput(raw, defaultNow = Date.now()) {
+  if (!isRecord2(raw)) return null;
+  const updatedAt = normalizeEpochMs(raw.updatedAt ?? raw.updated_at) ?? Math.max(0, Math.floor(defaultNow));
+  if (isRecord2(raw.rate_limits)) {
+    return parseClaudeRateLimits(raw, updatedAt);
+  }
+  if (Array.isArray(raw.windows)) {
+    return parseCanonicalQuota(raw, updatedAt);
+  }
+  if ("primary" in raw || "secondary" in raw || "limit_id" in raw) {
+    return parseCodexRateLimits(raw, updatedAt);
+  }
+  return null;
+}
+async function scanQuotaDropDir(quotasDir, store) {
+  let entries;
+  try {
+    entries = await fs2.readdir(quotasDir, { withFileTypes: true });
+  } catch (error) {
+    if (error.code === "ENOENT") return 0;
+    throw error;
+  }
+  let updated = 0;
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith(".json") || entry.name.startsWith(".")) continue;
+    const filePath = path4.join(quotasDir, entry.name);
+    try {
+      const [stat, text] = await Promise.all([fs2.stat(filePath), fs2.readFile(filePath, "utf8")]);
+      const parsed = JSON.parse(text);
+      const snapshot = normalizeQuotaInput(parsed, stat.mtimeMs);
+      if (snapshot && store.upsertQuota(snapshot)) updated += 1;
+    } catch {
+    }
+  }
+  return updated;
+}
+
+// apps/collector/src/sources/index.ts
+import path9 from "node:path";
+
+// apps/collector/src/sources/antigravity.ts
+import { existsSync, promises as fs3, realpathSync, statSync } from "node:fs";
+import path5 from "node:path";
+import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
+
+// apps/collector/src/stream.ts
+import { createReadStream } from "node:fs";
+var NEWLINE = 10;
+var DEFAULT_CHUNK_SIZE = 1 << 20;
+async function readLinesFromOffset(filePath, options) {
+  const start = Math.max(0, Math.floor(options.start));
+  const maxBytes = options.maxBytes ?? Number.POSITIVE_INFINITY;
+  let offset = start;
+  let stopped = false;
+  const pending = [];
+  const stream = createReadStream(filePath, { start, highWaterMark: DEFAULT_CHUNK_SIZE });
+  try {
+    for await (const chunk of stream) {
+      const data = chunk;
+      let cursor = 0;
+      while (true) {
+        const newline = data.indexOf(NEWLINE, cursor);
+        if (newline === -1) {
+          if (cursor < data.length) pending.push(data.subarray(cursor));
+          break;
+        }
+        let line;
+        if (pending.length > 0) {
+          pending.push(data.subarray(cursor, newline));
+          line = Buffer.concat(pending);
+          pending.length = 0;
+        } else {
+          line = data.subarray(cursor, newline);
+        }
+        offset += line.length + 1;
+        options.onLine(line, offset);
+        cursor = newline + 1;
+        if (offset - start >= maxBytes) {
+          stopped = true;
+          break;
+        }
+      }
+      if (stopped) break;
+    }
+  } finally {
+    stream.destroy();
+  }
+  const size = options.sizeHint;
+  const more = stopped && (size === void 0 ? true : offset < size);
+  return { nextOffset: offset, more, bytesRead: offset - start };
 }
 
 // apps/collector/src/sources/antigravity.ts
@@ -2819,25 +3157,25 @@ function canonicalKey(target) {
   try {
     return realpathSync(target);
   } catch {
-    return path4.resolve(target);
+    return path5.resolve(target);
   }
 }
 function resolveAntigravityRoots(configuredRoot, explicitOverride) {
   const candidates = [];
   if (explicitOverride) {
     candidates.push(configuredRoot);
-    if (existsSync(configuredRoot) && !existsSync(path4.join(configuredRoot, "conversations")) && !existsSync(path4.join(configuredRoot, "brain"))) {
+    if (existsSync(configuredRoot) && !existsSync(path5.join(configuredRoot, "conversations")) && !existsSync(path5.join(configuredRoot, "brain"))) {
       for (const surface of DEFAULT_GEMINI_SURFACES) {
-        candidates.push(path4.join(configuredRoot, surface));
+        candidates.push(path5.join(configuredRoot, surface));
       }
     }
   } else {
-    const geminiDir = path4.dirname(configuredRoot);
-    const homeDir = path4.dirname(geminiDir);
+    const geminiDir = path5.dirname(configuredRoot);
+    const homeDir = path5.dirname(geminiDir);
     for (const surface of DEFAULT_GEMINI_SURFACES) {
-      candidates.push(path4.join(geminiDir, surface));
+      candidates.push(path5.join(geminiDir, surface));
     }
-    candidates.push(path4.join(homeDir, ".config", "antigravity"));
+    candidates.push(path5.join(homeDir, ".config", "antigravity"));
   }
   const existing = [];
   const seen = /* @__PURE__ */ new Set();
@@ -2855,31 +3193,31 @@ function resolveAntigravityRoots(configuredRoot, explicitOverride) {
   return existing;
 }
 function sessionIdFromTranscriptPath(filePath) {
-  const logsDir = path4.dirname(filePath);
-  const sysGenDir = path4.dirname(logsDir);
-  if (path4.basename(logsDir) === "logs" && path4.basename(sysGenDir) === ".system_generated") {
-    return path4.basename(path4.dirname(sysGenDir)) || "unknown";
+  const logsDir = path5.dirname(filePath);
+  const sysGenDir = path5.dirname(logsDir);
+  if (path5.basename(logsDir) === "logs" && path5.basename(sysGenDir) === ".system_generated") {
+    return path5.basename(path5.dirname(sysGenDir)) || "unknown";
   }
-  return path4.basename(logsDir) || "unknown";
+  return path5.basename(logsDir) || "unknown";
 }
 async function discoverAntigravityFiles(roots) {
   const dbFiles = [];
   const transcriptFiles = [];
   const seenFiles = /* @__PURE__ */ new Set();
   for (const root of roots) {
-    const convDir = existsSync(path4.join(root, "conversations")) ? path4.join(root, "conversations") : root;
+    const convDir = existsSync(path5.join(root, "conversations")) ? path5.join(root, "conversations") : root;
     const convStack = [{ dir: convDir, depth: 0 }];
     while (convStack.length > 0) {
       const current = convStack.pop();
       if (!current) continue;
       let entries;
       try {
-        entries = await fs2.readdir(current.dir, { withFileTypes: true });
+        entries = await fs3.readdir(current.dir, { withFileTypes: true });
       } catch {
         continue;
       }
       for (const entry of entries) {
-        const fullPath = path4.join(current.dir, entry.name);
+        const fullPath = path5.join(current.dir, entry.name);
         if (entry.isDirectory()) {
           if (convDir !== root && current.depth < 3) {
             convStack.push({ dir: fullPath, depth: current.depth + 1 });
@@ -2892,11 +3230,11 @@ async function discoverAntigravityFiles(roots) {
         const key = canonicalKey(fullPath);
         if (seenFiles.has(key)) continue;
         try {
-          const dbStat = await fs2.stat(fullPath);
+          const dbStat = await fs3.stat(fullPath);
           let walSize = 0;
           let walMtime = 0;
           try {
-            const walStat = await fs2.stat(`${fullPath}-wal`);
+            const walStat = await fs3.stat(`${fullPath}-wal`);
             if (walStat.isFile() && walStat.size > 0) {
               walSize = walStat.size;
               walMtime = Math.floor(walStat.mtimeMs);
@@ -2909,13 +3247,13 @@ async function discoverAntigravityFiles(roots) {
             rawDbSize: dbStat.size,
             size: dbStat.size + walSize,
             mtimeMs: Math.max(Math.floor(dbStat.mtimeMs), walMtime),
-            sessionId: path4.basename(entry.name, ".db")
+            sessionId: path5.basename(entry.name, ".db")
           });
         } catch {
         }
       }
     }
-    const brainDir = path4.join(root, "brain");
+    const brainDir = path5.join(root, "brain");
     if (!existsSync(brainDir)) continue;
     const brainStack = [{ dir: brainDir, depth: 0 }];
     while (brainStack.length > 0) {
@@ -2923,13 +3261,13 @@ async function discoverAntigravityFiles(roots) {
       if (!current) continue;
       let entries;
       try {
-        entries = await fs2.readdir(current.dir, { withFileTypes: true });
+        entries = await fs3.readdir(current.dir, { withFileTypes: true });
       } catch {
         continue;
       }
       const names = new Set(entries.map((e) => e.name));
       for (const entry of entries) {
-        const fullPath = path4.join(current.dir, entry.name);
+        const fullPath = path5.join(current.dir, entry.name);
         if (entry.isDirectory()) {
           if (current.depth < MAX_WALK_DEPTH) {
             brainStack.push({ dir: fullPath, depth: current.depth + 1 });
@@ -2943,7 +3281,7 @@ async function discoverAntigravityFiles(roots) {
         const key = canonicalKey(fullPath);
         if (seenFiles.has(key)) continue;
         try {
-          const stat = await fs2.stat(fullPath);
+          const stat = await fs3.stat(fullPath);
           seenFiles.add(key);
           transcriptFiles.push({
             path: fullPath,
@@ -2962,7 +3300,7 @@ async function discoverAntigravityFiles(roots) {
 }
 
 // apps/collector/src/sources/claude.ts
-import path5 from "node:path";
+import path6 from "node:path";
 var ASSISTANT_MARKER = Buffer.from('"type":"assistant"');
 var ASSISTANT_MARKER_PRETTY = Buffer.from('"type": "assistant"');
 var SYNTHETIC_MODEL = "<synthetic>";
@@ -2992,8 +3330,8 @@ function parseClaudeLine(line, filePath, offsetAfter, ctx) {
   const details = isRecord2(usage.output_tokens_details) ? usage.output_tokens_details : null;
   const ts = parseTimestamp(parsed.timestamp);
   if (ts === null) return null;
-  const fileName = path5.basename(filePath);
-  const sessionId = stringValue(parsed.sessionId).trim() || path5.basename(filePath, path5.extname(filePath));
+  const fileName = path6.basename(filePath);
+  const sessionId = stringValue(parsed.sessionId).trim() || path6.basename(filePath, path6.extname(filePath));
   const messageId = stringValue(message.id).trim();
   const id = messageId.length > 0 ? `claude:${messageId}` : `claude:${fileName}:${offsetAfter}`;
   return buildUsageEvent(
@@ -3079,14 +3417,14 @@ async function scanClaudeFile(input) {
 var claudeSource = {
   id: "claude",
   mode: "append",
-  watchDir: (root) => path5.join(root, "projects"),
+  watchDir: (root) => path6.join(root, "projects"),
   match: (fileName) => fileName.endsWith(".jsonl"),
   parseFile: scanClaudeFile
 };
 
 // apps/collector/src/sources/codex.ts
-import { existsSync as existsSync3, promises as fs3, realpathSync as realpathSync2 } from "node:fs";
-import path6 from "node:path";
+import { existsSync as existsSync3, promises as fs4, realpathSync as realpathSync2 } from "node:fs";
+import path7 from "node:path";
 import { DatabaseSync as DatabaseSync3 } from "node:sqlite";
 
 // apps/collector/src/zstd.ts
@@ -3252,11 +3590,11 @@ function normalizeUsage(raw) {
   };
 }
 function fileUuid(filePath) {
-  const base = path6.basename(filePath);
+  const base = path7.basename(filePath);
   const match = UUID_FILE_PATTERN.exec(base);
   if (match && match[1]) return match[1];
   if (base.toLowerCase().endsWith(".jsonl.zst")) return base.slice(0, -".jsonl.zst".length);
-  return path6.basename(filePath, ".jsonl");
+  return path7.basename(filePath, ".jsonl");
 }
 function isCodexRolloutFile(fileName) {
   if (!fileName.startsWith("rollout-")) return false;
@@ -3318,7 +3656,14 @@ function applyTurnContext(state, payload) {
   const agentRole = stringValue(payload.agent_role).trim();
   if (agentRole) state.agent = agentRole;
 }
-function handleLine(line, state, filePath, offsetAfter, ctx, events) {
+function recordQuotaSnapshot(quotas, snapshot) {
+  if (!snapshot) return;
+  const existing = quotas.get(snapshot.id);
+  if (!existing || snapshot.updatedAt >= existing.updatedAt) {
+    quotas.set(snapshot.id, snapshot);
+  }
+}
+function handleLine(line, state, filePath, offsetAfter, fallbackTs, ctx, events, quotas) {
   const hasMeta = line.indexOf(SESSION_META_MARKER) !== -1;
   const hasTurn = !hasMeta && line.indexOf(TURN_CONTEXT_MARKER) !== -1;
   const hasTokenCount = !hasMeta && !hasTurn && line.indexOf(TOKEN_COUNT_MARKER) !== -1;
@@ -3342,6 +3687,10 @@ function handleLine(line, state, filePath, offsetAfter, ctx, events) {
     return;
   }
   if (!hasTokenCount || type !== "event_msg" || payload.type !== "token_count") return;
+  const eventTs = parseTimestamp(parsed.timestamp);
+  if (payload.rate_limits !== void 0) {
+    recordQuotaSnapshot(quotas, parseCodexRateLimits(payload.rate_limits, eventTs ?? fallbackTs));
+  }
   const info = isRecord2(payload.info) ? payload.info : null;
   if (!info) return;
   const lastUsage = isRecord2(info.last_token_usage) ? info.last_token_usage : null;
@@ -3358,7 +3707,7 @@ function handleLine(line, state, filePath, offsetAfter, ctx, events) {
   if (!raw) return;
   const counts = normalizeUsage(raw);
   if (sumTokens(counts) <= 0) return;
-  const ts = parseTimestamp(parsed.timestamp);
+  const ts = eventTs;
   if (ts === null) return;
   const ordinal = Number(parsed.ordinal);
   const ordinalKey = Number.isFinite(ordinal) ? String(Math.floor(ordinal)) : `offset${offsetAfter}`;
@@ -3400,11 +3749,12 @@ async function scanCodexFile(input) {
   if (isCompressedCodexFile(file.path)) {
     const state2 = emptyState();
     const events2 = [];
+    const quotas2 = /* @__PURE__ */ new Map();
     const seen2 = /* @__PURE__ */ new Set();
     const decompressed = await decompressZstdFile(file.path);
     parseLinesFromBuffer(decompressed.data, (line, nextOffset) => {
       const before = events2.length;
-      handleLine(line, state2, file.path, nextOffset, ctx, events2);
+      handleLine(line, state2, file.path, nextOffset, file.mtimeMs, ctx, events2, quotas2);
       if (events2.length === before) return;
       const event = events2[events2.length - 1];
       if (!event) return;
@@ -3416,11 +3766,13 @@ async function scanCodexFile(input) {
       offset: file.size,
       size: file.size,
       mtimeMs: file.mtimeMs,
-      more: false
+      more: false,
+      ...quotas2.size > 0 ? { quotas: [...quotas2.values()] } : {}
     };
   }
   const state = loadParserState(input.priorParserState);
   const events = [];
+  const quotas = /* @__PURE__ */ new Map();
   const seen = /* @__PURE__ */ new Set();
   const read = await readLinesFromOffset(file.path, {
     start: startOffsetFor(file, input.prior),
@@ -3428,7 +3780,7 @@ async function scanCodexFile(input) {
     sizeHint: file.size,
     onLine: (line, nextOffset) => {
       const before = events.length;
-      handleLine(line, state, file.path, nextOffset, ctx, events);
+      handleLine(line, state, file.path, nextOffset, file.mtimeMs, ctx, events, quotas);
       if (events.length === before) return;
       const event = events[events.length - 1];
       if (!event) return;
@@ -3442,20 +3794,21 @@ async function scanCodexFile(input) {
     size: file.size,
     mtimeMs: file.mtimeMs,
     more: read.more,
-    parserState: JSON.stringify(state)
+    parserState: JSON.stringify(state),
+    ...quotas.size > 0 ? { quotas: [...quotas.values()] } : {}
   };
 }
 function canonicalKey2(target) {
   try {
     return realpathSync2(target);
   } catch {
-    return path6.resolve(target);
+    return path7.resolve(target);
   }
 }
 async function locateLatestStateDb(codexRoot) {
   let entries;
   try {
-    entries = await fs3.readdir(codexRoot, { withFileTypes: true });
+    entries = await fs4.readdir(codexRoot, { withFileTypes: true });
   } catch {
     return null;
   }
@@ -3468,7 +3821,7 @@ async function locateLatestStateDb(codexRoot) {
     const ver = Number.parseInt(match[1], 10);
     if (Number.isFinite(ver) && ver > bestVersion) {
       bestVersion = ver;
-      bestPath = path6.join(codexRoot, entry.name);
+      bestPath = path7.join(codexRoot, entry.name);
     }
   }
   return bestPath;
@@ -3478,8 +3831,8 @@ function resolveRolloutOnDisk(rawRolloutPath, codexRoot) {
   if (rawRolloutPath.endsWith(".jsonl")) {
     candidates.push(`${rawRolloutPath}.zst`);
   }
-  const base = path6.basename(rawRolloutPath);
-  const archivedPath = path6.join(codexRoot, "archived_sessions", base);
+  const base = path7.basename(rawRolloutPath);
+  const archivedPath = path7.join(codexRoot, "archived_sessions", base);
   candidates.push(archivedPath);
   if (base.endsWith(".jsonl")) {
     candidates.push(`${archivedPath}.zst`);
@@ -3534,12 +3887,12 @@ async function walkCodexDir(rootDir, minCalendarDate, addCandidate) {
     if (!current) continue;
     let entries;
     try {
-      entries = await fs3.readdir(current.dir, { withFileTypes: true });
+      entries = await fs4.readdir(current.dir, { withFileTypes: true });
     } catch {
       continue;
     }
     for (const entry of entries) {
-      const fullPath = path6.join(current.dir, entry.name);
+      const fullPath = path7.join(current.dir, entry.name);
       if (entry.isDirectory()) {
         if (current.depth >= 8) continue;
         if (minCalendarDate !== null) {
@@ -3571,7 +3924,7 @@ async function discoverCodexFiles(codexRoot, cutoffMs) {
     const key = canonicalKey2(filePath);
     if (discovered.has(key)) return;
     try {
-      const stat = await fs3.stat(filePath);
+      const stat = await fs4.stat(filePath);
       if (!stat.isFile()) return;
       discovered.set(key, { path: filePath, size: stat.size, mtimeMs: Math.floor(stat.mtimeMs) });
     } catch {
@@ -3585,11 +3938,11 @@ async function discoverCodexFiles(codexRoot, cutoffMs) {
     }
   }
   const minCalendarDate = indexedPaths !== null && cutoffMs > 0 ? new Date(Math.max(0, cutoffMs - 2 * 864e5)).toISOString().slice(0, 10) : null;
-  const sessionsDir = path6.join(codexRoot, "sessions");
+  const sessionsDir = path7.join(codexRoot, "sessions");
   if (existsSync3(sessionsDir)) {
     await walkCodexDir(sessionsDir, minCalendarDate, addCandidate);
   }
-  const archivedDir = path6.join(codexRoot, "archived_sessions");
+  const archivedDir = path7.join(codexRoot, "archived_sessions");
   if (existsSync3(archivedDir)) {
     await walkCodexDir(archivedDir, null, addCandidate);
   }
@@ -3597,16 +3950,59 @@ async function discoverCodexFiles(codexRoot, cutoffMs) {
   out.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
   return out;
 }
+async function bootstrapCodexQuotas(codexRoot, maxFiles = 3) {
+  const sessionsDir = path7.join(codexRoot, "sessions");
+  if (!existsSync3(sessionsDir)) return [];
+  const recentCutoff = new Date(Date.now() - 14 * 864e5).toISOString().slice(0, 10);
+  const candidates = [];
+  await walkCodexDir(sessionsDir, recentCutoff, async (filePath) => {
+    if (!filePath.endsWith(".jsonl")) return;
+    try {
+      const stat = await fs4.stat(filePath);
+      if (stat.isFile()) candidates.push({ path: filePath, mtimeMs: Math.floor(stat.mtimeMs) });
+    } catch {
+    }
+  });
+  if (candidates.length === 0) return [];
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const quotas = /* @__PURE__ */ new Map();
+  for (const candidate of candidates.slice(0, Math.max(1, maxFiles))) {
+    let text;
+    try {
+      text = await fs4.readFile(candidate.path, "utf8");
+    } catch {
+      continue;
+    }
+    const lines = text.split("\n");
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const rawLine = lines[i];
+      if (!rawLine || !rawLine.includes('"rate_limits"')) continue;
+      let parsed;
+      try {
+        parsed = JSON.parse(rawLine);
+      } catch {
+        continue;
+      }
+      if (!isRecord2(parsed) || parsed.type !== "event_msg") continue;
+      const payload = isRecord2(parsed.payload) ? parsed.payload : null;
+      if (!payload || payload.type !== "token_count" || payload.rate_limits === void 0) continue;
+      const ts = parseTimestamp(parsed.timestamp) ?? candidate.mtimeMs;
+      recordQuotaSnapshot(quotas, parseCodexRateLimits(payload.rate_limits, ts));
+      break;
+    }
+  }
+  return [...quotas.values()];
+}
 var codexSource = {
   id: "codex",
   mode: "append",
-  watchDir: (root) => path6.join(root, "sessions"),
+  watchDir: (root) => path7.join(root, "sessions"),
   match: isCodexRolloutFile,
   parseFile: scanCodexFile
 };
 
 // apps/collector/src/sources/dsh.ts
-import path7 from "node:path";
+import path8 from "node:path";
 var DSH_SESSION_FILE = "session.v4.jsonl.zstd";
 function parseDshLines(text, fallbackSessionId, ctx) {
   const events = [];
@@ -3689,7 +4085,7 @@ function parseDshLines(text, fallbackSessionId, ctx) {
 }
 async function scanDshFile(input) {
   const { file, ctx } = input;
-  const fallbackSessionId = path7.basename(path7.dirname(file.path));
+  const fallbackSessionId = path8.basename(path8.dirname(file.path));
   const decompressed = await decompressZstdFile(file.path);
   const { events } = parseDshLines(decompressed.data.toString("utf8"), fallbackSessionId, ctx);
   return {
@@ -3704,7 +4100,7 @@ async function scanDshFile(input) {
 var dshSource = {
   id: "dsh",
   mode: "whole",
-  watchDir: (root) => path7.join(root, "sessions"),
+  watchDir: (root) => path8.join(root, "sessions"),
   match: (fileName) => fileName === DSH_SESSION_FILE,
   parseFile: scanDshFile
 };
@@ -3814,10 +4210,10 @@ var JSONL_BY_ID = new Map(
 var opencodeDatabaseParser = scanOpencodeDatabase;
 function sourceTargets(paths) {
   return [
-    { id: "claude", root: paths.claude, watchPath: path8.join(paths.claude, "projects") },
-    { id: "codex", root: paths.codex, watchPath: path8.join(paths.codex, "sessions") },
-    { id: "opencode", root: paths.opencode, watchPath: path8.join(paths.opencode, "opencode.db") },
-    { id: "dsh", root: paths.dsh, watchPath: path8.join(paths.dsh, "sessions") },
+    { id: "claude", root: paths.claude, watchPath: path9.join(paths.claude, "projects") },
+    { id: "codex", root: paths.codex, watchPath: path9.join(paths.codex, "sessions") },
+    { id: "opencode", root: paths.opencode, watchPath: path9.join(paths.opencode, "opencode.db") },
+    { id: "dsh", root: paths.dsh, watchPath: path9.join(paths.dsh, "sessions") },
     { id: "antigravity", root: paths.antigravity, watchPath: paths.antigravity }
   ];
 }
@@ -3837,19 +4233,19 @@ async function discoverFiles(dir, match) {
     if (!current) continue;
     let entries;
     try {
-      entries = await fs4.readdir(current.dir, { withFileTypes: true });
+      entries = await fs5.readdir(current.dir, { withFileTypes: true });
     } catch {
       continue;
     }
     for (const entry of entries) {
-      const fullPath = path9.join(current.dir, entry.name);
+      const fullPath = path10.join(current.dir, entry.name);
       if (entry.isDirectory()) {
         if (current.depth < MAX_WALK_DEPTH2) stack.push({ dir: fullPath, depth: current.depth + 1 });
         continue;
       }
       if (!entry.isFile() || !match(entry.name)) continue;
       try {
-        const stat = await fs4.stat(fullPath);
+        const stat = await fs5.stat(fullPath);
         files.push({ path: fullPath, size: stat.size, mtimeMs: Math.floor(stat.mtimeMs) });
       } catch {
       }
@@ -3900,6 +4296,7 @@ var Scanner = class {
   options;
   statuses = /* @__PURE__ */ new Map();
   running = false;
+  codexQuotaBootstrapped = false;
   /** Seeds per-source counters from SQLite so health is correct before the first scan. */
   init() {
     const stats = this.store.sourceEventStats();
@@ -3917,7 +4314,7 @@ var Scanner = class {
   watchRoots() {
     const roots = sourceTargets(this.config.paths).filter((target) => target.id !== "antigravity" && existsSync4(target.watchPath)).map((target) => target.watchPath);
     if (this.config.sources.codex) {
-      const archivedCodex = path9.join(this.config.paths.codex, "archived_sessions");
+      const archivedCodex = path10.join(this.config.paths.codex, "archived_sessions");
       if (existsSync4(archivedCodex) && !roots.includes(archivedCodex)) {
         roots.push(archivedCodex);
       }
@@ -3932,7 +4329,7 @@ var Scanner = class {
   activeAntigravityRoots() {
     const explicit = typeof this.config.raw.paths?.antigravity === "string" && this.config.raw.paths.antigravity.trim().length > 0;
     return resolveAntigravityRoots(this.config.paths.antigravity, explicit).filter(
-      (root) => existsSync4(path9.join(root, "conversations")) || existsSync4(path9.join(root, "brain")) || path9.basename(root) === "conversations"
+      (root) => existsSync4(path10.join(root, "conversations")) || existsSync4(path10.join(root, "brain")) || path10.basename(root) === "conversations"
     );
   }
   stats() {
@@ -3995,6 +4392,15 @@ var Scanner = class {
       if (!only || only === "antigravity") {
         sources.push(await this.scanAntigravity(ctx, cutoff));
       }
+      if ((!only || only === "codex") && this.config.sources.codex && !this.codexQuotaBootstrapped) {
+        this.codexQuotaBootstrapped = true;
+        const hasCodexQuota = this.store.listQuotas().some((q) => q.source === "codex");
+        if (!hasCodexQuota) {
+          const seeded = await bootstrapCodexQuotas(this.config.paths.codex);
+          if (seeded.length > 0) this.store.upsertQuotas(seeded);
+        }
+      }
+      await scanQuotaDropDir(path10.join(this.config.home, "quotas"), this.store);
       const newEvents = sources.reduce((sum, source) => sum + source.newEvents, 0);
       const updatedEvents = sources.reduce((sum, source) => sum + (source.updatedEvents ?? 0), 0);
       const pending = sources.some((source) => source.filesPending > 0);
@@ -4043,7 +4449,7 @@ var Scanner = class {
     const candidateRoots = resolveAntigravityRoots(this.config.paths.antigravity, explicit);
     const { dbFiles, transcriptFiles } = await discoverAntigravityFiles(candidateRoots);
     const hasActiveSurface = dbFiles.length > 0 || transcriptFiles.length > 0 || candidateRoots.some(
-      (root) => existsSync4(path9.join(root, "conversations")) || existsSync4(path9.join(root, "brain"))
+      (root) => existsSync4(path10.join(root, "conversations")) || existsSync4(path10.join(root, "brain"))
     );
     if (!hasActiveSurface) {
       status.enabled = false;
@@ -4149,6 +4555,9 @@ var Scanner = class {
         if (result.parserState !== void 0 && result.parserState !== null) {
           this.store.setKv(parserStateKey, result.parserState);
         }
+        if (result.quotas && result.quotas.length > 0) {
+          this.store.upsertQuotas(result.quotas);
+        }
         if (result.more) filesPending += 1;
         filesScanned += 1;
       } catch (caught) {
@@ -4172,7 +4581,7 @@ var Scanner = class {
   async scanOpencode(ctx) {
     const startedAt = Date.now();
     const status = this.statusFor("opencode");
-    const watchPath = path9.join(this.config.paths.opencode, "opencode.db");
+    const watchPath = path10.join(this.config.paths.opencode, "opencode.db");
     if (!existsSync4(watchPath)) {
       status.enabled = false;
       status.error = null;
@@ -4226,7 +4635,7 @@ var Scanner = class {
     const status = this.statusFor(spec.id);
     const root = this.config.paths[spec.id];
     const watchPath = spec.watchDir(root);
-    const hasCodexSurface = spec.id === "codex" && (existsSync4(watchPath) || existsSync4(path9.join(root, "archived_sessions")) || existsSync4(path9.join(root, "state_5.sqlite")));
+    const hasCodexSurface = spec.id === "codex" && (existsSync4(watchPath) || existsSync4(path10.join(root, "archived_sessions")) || existsSync4(path10.join(root, "state_5.sqlite")));
     if (!this.config.sources[spec.id] || !existsSync4(watchPath) && !hasCodexSurface) {
       status.enabled = false;
       status.error = null;
@@ -4292,6 +4701,9 @@ var Scanner = class {
         });
         if (result.parserState !== void 0 && result.parserState !== null) {
           this.store.setKv(parserStateKey, result.parserState);
+        }
+        if (result.quotas && result.quotas.length > 0) {
+          this.store.upsertQuotas(result.quotas);
         }
         if (result.more) filesPending += 1;
         if (result.warning) lastError = result.warning;
@@ -4678,6 +5090,45 @@ function renderCollectorDashboardHtml(options) {
       font-weight: 600;
       cursor: pointer;
     }
+    .quota-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 12px;
+      margin-top: 10px;
+    }
+    .quota-card {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .quota-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .quota-win {
+      margin-top: 8px;
+    }
+    .quota-win-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      margin-bottom: 4px;
+    }
+    .quota-track {
+      height: 7px;
+      background: var(--inset);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .quota-fill {
+      height: 100%;
+      border-radius: 999px;
+    }
   </style>
 </head>
 <body>
@@ -4743,6 +5194,14 @@ function renderCollectorDashboardHtml(options) {
         <div class="kpi-val mono" id="kpiStreak">0d</div>
         <div class="kpi-sub" id="kpiLastActive">Local SQLite telemetry</div>
       </div>
+    </section>
+
+    <section class="card" id="quotasSection" style="display:none;margin-bottom:16px">
+      <div class="card-label" style="margin-bottom:2px">
+        <span>Official Agent Quotas <span style="font-weight:400;color:var(--ink-faint)">(local-only)</span></span>
+        <span class="mono" id="quotasUpdated" style="color:var(--ink-faint)"></span>
+      </div>
+      <div class="quota-grid" id="quotasGrid"></div>
     </section>
 
     <section class="main-grid">
@@ -4811,6 +5270,37 @@ function renderCollectorDashboardHtml(options) {
     document.documentElement.setAttribute('data-theme', state.theme);
 
     const SERIES = ['#10b981', '#38bdf8', '#f59e0b', '#fb7185', '#34d399', '#22d3ee'];
+    const SOURCE_COLOR = {
+      claude: '#D97757',
+      codex: '#10A37F',
+      opencode: '#6C7BFF',
+      dsh: '#4D6BFE',
+      antigravity: '#22D3EE',
+      gemini: '#4285F4',
+    };
+    function fmtQuotaPct(v) {
+      const n = Math.max(0, Math.min(100, Number(v || 0)));
+      return (Math.abs(n - Math.round(n)) < 0.05 ? String(Math.round(n)) : n.toFixed(1)) + '%';
+    }
+    function fmtCountdown(ts, now) {
+      if (!Number.isFinite(ts) || ts <= 0) return '';
+      const diff = ts - now;
+      if (diff <= 0) return 'now';
+      const mins = Math.floor(diff / 60000);
+      if (mins < 60) return 'in ' + Math.max(1, mins) + 'm';
+      const hrs = Math.floor(mins / 60);
+      if (hrs < 48) return 'in ' + hrs + 'h ' + (mins % 60) + 'm';
+      const days = Math.floor(hrs / 24);
+      return 'in ' + days + 'd ' + (hrs % 24) + 'h';
+    }
+    function fmtRelPast(ts, now) {
+      if (!Number.isFinite(ts) || ts <= 0) return '';
+      const diff = Math.max(0, now - ts);
+      if (diff < 60000) return 'just now';
+      if (diff < 3600000) return Math.floor(diff / 60000) + 'm ago';
+      if (diff < 86400000) return Math.floor(diff / 3600000) + 'h ago';
+      return Math.floor(diff / 86400000) + 'd ago';
+    }
 
     function fmtTokens(n) {
       if (!Number.isFinite(n)) return '\u2014';
@@ -5005,6 +5495,50 @@ function renderCollectorDashboardHtml(options) {
           '</div>'
         )).join('');
 
+      // Official local agent quotas
+      const quotas = s.quotas || [];
+      const quotasSection = document.getElementById('quotasSection');
+      if (quotas.length === 0) {
+        quotasSection.style.display = 'none';
+      } else {
+        quotasSection.style.display = 'block';
+        const latestQuotaAt = Math.max(...quotas.map((q) => q.updatedAt || 0));
+        document.getElementById('quotasUpdated').textContent = latestQuotaAt > 0 ? ('Updated ' + fmtRelPast(latestQuotaAt, now)) : '';
+        document.getElementById('quotasGrid').innerHTML = quotas.map((q) => {
+          const dotColor = SOURCE_COLOR[q.source] || 'var(--blue)';
+          const planBadge = q.plan ? '<span class="pill mono">' + esc(String(q.plan).toUpperCase()) + '</span>' : '';
+          const winsHtml = (q.windows || []).map((w) => {
+            const pct = Math.max(0, Math.min(100, Number(w.usedPercent || 0)));
+            const barColor = pct >= 85 ? 'var(--red)' : pct >= 60 ? 'var(--amber)' : 'var(--teal)';
+            const resetStr = w.resetsAt ? ('resets ' + fmtCountdown(w.resetsAt, now)) : '';
+            return '<div class="quota-win">' +
+              '<div class="quota-win-row">' +
+              '<span class="mono" style="font-weight:600">' + esc(w.label || w.id) + ' <span style="color:var(--ink-faint);font-weight:400">' + esc(resetStr) + '</span></span>' +
+              '<span class="mono" style="font-weight:700;color:' + barColor + '">' + esc(fmtQuotaPct(pct)) + '</span>' +
+              '</div>' +
+              '<div class="quota-track"><div class="quota-fill" style="width:' + Math.max(2, Math.round(pct)) + '%;background:' + barColor + '"></div></div>' +
+              '</div>';
+          }).join('');
+          const creditsHtml = q.credits && (q.credits.unlimited || q.credits.balance !== null)
+            ? '<div class="mono" style="margin-top:9px;font-size:11.5px;color:var(--ink-dim)">Credits: ' +
+              (q.credits.unlimited ? 'Unlimited' : Number(q.credits.balance).toLocaleString('en-US', { maximumFractionDigits: 2 })) +
+              '</div>'
+            : '';
+          return '<div class="quota-card">' +
+            '<div class="quota-head">' +
+            '<div style="display:flex;align-items:center;gap:8px">' +
+            '<span class="dot" style="background:' + esc(dotColor) + '"></span>' +
+            '<strong>' + esc(q.label || q.source) + '</strong>' +
+            planBadge +
+            '</div>' +
+            '<span class="mono" style="font-size:11.5px;color:var(--ink-faint)">' + esc(fmtRelPast(q.updatedAt, now)) + '</span>' +
+            '</div>' +
+            winsHtml +
+            creditsHtml +
+            '</div>';
+        }).join('');
+      }
+
       // Collector sources
       const meta = s.collector || {};
       document.getElementById('collectorVer').textContent = 'v' + (meta.version || '');
@@ -5110,6 +5644,7 @@ function renderCollectorDashboardHtml(options) {
 
 // apps/collector/src/server.ts
 var MAX_BODY_BYTES = 2 * 1024 * 1024;
+var MAX_QUOTA_BODY_BYTES = 64 * 1024;
 var DEFAULT_DAILY_DAYS2 = 14;
 var IMPLEMENTED_SOURCES = ["claude", "codex", "opencode", "dsh", "antigravity"];
 var HttpError = class extends Error {
@@ -5182,12 +5717,53 @@ function collectorMeta(ctx, now) {
 function buildSummary(ctx, url, now) {
   const range = parseRange(url);
   const dailyDays = parseDailyDays(url);
+  const quotas = ctx.quotas ? ctx.quotas() : [];
   return ctx.aggregator.finalize({
     range,
     dailyDays,
     now,
     liveWindowMs: ctx.liveWindowMs,
-    collector: collectorMeta(ctx, now)
+    collector: collectorMeta(ctx, now),
+    ...quotas.length > 0 ? { quotas } : {}
+  });
+}
+async function readJsonBody(request, maxBytes) {
+  return await new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    };
+    request.on("data", (chunk) => {
+      if (settled) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        request.destroy();
+        fail(new HttpError(413, "payload_too_large", `body must be at most ${maxBytes} bytes`));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    request.on("end", () => {
+      if (settled) return;
+      settled = true;
+      const text = Buffer.concat(chunks).toString("utf8").trim();
+      if (text.length === 0) {
+        reject(new HttpError(400, "invalid_json", "request body must not be empty"));
+        return;
+      }
+      try {
+        resolve(JSON.parse(text));
+      } catch {
+        reject(new HttpError(400, "invalid_json", "request body must be valid JSON"));
+      }
+    });
+    request.on("error", (error) => {
+      fail(new HttpError(400, "invalid_body", error.message));
+    });
   });
 }
 function methodNotAllowed(response, allowed) {
@@ -5210,7 +5786,6 @@ async function handleRequest(ctx, request, response, port, cleanups) {
       sendError(response, 413, "payload_too_large", `body must be at most ${MAX_BODY_BYTES} bytes`);
       return;
     }
-    request.resume();
   }
   const pathname = url.pathname;
   if (pathname === "/" || pathname === "/dashboard") {
@@ -5264,8 +5839,29 @@ async function handleRequest(ctx, request, response, port, cleanups) {
     sendJson(response, 200, { version: ctx.version, demo: ctx.demo });
     return;
   }
+  if (pathname === "/api/quotas") {
+    if (method !== "GET") return methodNotAllowed(response, "GET");
+    sendJson(response, 200, { quotas: ctx.quotas ? ctx.quotas() : [] });
+    return;
+  }
+  if (pathname === "/api/quota") {
+    if (method !== "POST") return methodNotAllowed(response, "POST");
+    const body = await readJsonBody(request, MAX_QUOTA_BODY_BYTES);
+    const quota = normalizeQuotaInput(body, nowFn());
+    if (!quota) {
+      throw new HttpError(400, "invalid_quota", "payload must contain valid official rate-limit or quota windows");
+    }
+    if (!ctx.recordQuota) {
+      sendJson(response, 200, { ok: false, disabled: true, quota });
+      return;
+    }
+    const stored = ctx.recordQuota(quota);
+    sendJson(response, 200, { ok: true, updated: stored, quota });
+    return;
+  }
   if (pathname === "/api/cloud/sync") {
     if (method !== "POST") return methodNotAllowed(response, "POST");
+    request.resume();
     if (!ctx.sync) {
       sendJson(response, 200, {
         ok: false,
@@ -5296,6 +5892,7 @@ async function handleRequest(ctx, request, response, port, cleanups) {
   }
   if (pathname === "/api/rescan") {
     if (method !== "POST") return methodNotAllowed(response, "POST");
+    request.resume();
     const source = url.searchParams.get("source");
     if (source !== null && !IMPLEMENTED_SOURCES.includes(source)) {
       throw new HttpError(
@@ -5320,12 +5917,14 @@ async function handleRequest(ctx, request, response, port, cleanups) {
     });
     const push = () => {
       try {
+        const quotas = ctx.quotas ? ctx.quotas() : [];
         const summary = ctx.aggregator.finalize({
           range,
           dailyDays: days,
           now: nowFn(),
           liveWindowMs: ctx.liveWindowMs,
-          collector: collectorMeta(ctx, nowFn())
+          collector: collectorMeta(ctx, nowFn()),
+          ...quotas.length > 0 ? { quotas } : {}
         });
         response.write(`event: summary
 data: ${JSON.stringify(summary)}
@@ -5414,13 +6013,13 @@ async function createCollectorServer(ctx, options) {
 import { randomBytes } from "node:crypto";
 import { existsSync as existsSync5, mkdirSync as mkdirSync2, readFileSync as readFileSync4, writeFileSync } from "node:fs";
 import os2 from "node:os";
-import path10 from "node:path";
+import path11 from "node:path";
 
 // apps/collector/src/version.ts
 import { readFileSync as readFileSync3 } from "node:fs";
 function readVersion() {
-  if ("0.5.7".length > 0) {
-    return "0.5.7";
+  if ("0.5.8".length > 0) {
+    return "0.5.8";
   }
   try {
     const url = new URL("../package.json", import.meta.url);
@@ -5428,7 +6027,7 @@ function readVersion() {
     if (typeof parsed.version === "string" && parsed.version.length > 0) return parsed.version;
   } catch {
   }
-  return "0.5.7";
+  return "0.5.8";
 }
 var VERSION = readVersion();
 
@@ -5710,8 +6309,8 @@ var CloudSync = class {
   resolveDeviceIdentity() {
     const platform = `${process.platform}-${process.arch}`;
     const defaultName = os2.hostname() || "Mac";
-    const homeDir = path10.dirname(this.options.configPath);
-    const deviceFile = path10.join(homeDir, "device.json");
+    const homeDir = path11.dirname(this.options.configPath);
+    const deviceFile = path11.join(homeDir, "device.json");
     try {
       if (existsSync5(deviceFile)) {
         const parsed = JSON.parse(readFileSync4(deviceFile, "utf8"));
@@ -5850,10 +6449,12 @@ async function runOnce(config, store) {
     getDays: () => aggregator.cloudDays({ maxDays: 400 }),
     timezone: () => config.timezone
   });
+  const quotas = store.listQuotas();
   const windowSummary = aggregator.finalize({
     range: config.backfillDays <= 7 ? "7d" : "30d",
     now: Date.now(),
     dailyDays: 30,
+    ...quotas.length > 0 ? { quotas } : {},
     collector: {
       version: VERSION,
       dbPath: config.dbPath,
@@ -5866,6 +6467,7 @@ async function runOnce(config, store) {
     range: "all",
     now: Date.now(),
     dailyDays: 30,
+    ...quotas.length > 0 ? { quotas } : {},
     collector: {
       version: VERSION,
       dbPath: config.dbPath,
@@ -5877,6 +6479,10 @@ async function runOnce(config, store) {
   console.log(
     `scan: ${newEvents} new events in ${(elapsedMs / 1e3).toFixed(2)}s \xB7 ${total.events} events in db \xB7 ${passes.length} pass(es)`
   );
+  if (quotas.length > 0) {
+    const quotaText = quotas.map((q) => `${q.label} [${q.windows.map((w) => `${w.label}:${Math.round(w.usedPercent)}%`).join(", ")}]`).join(" \xB7 ");
+    console.log(`quotas: ${quotaText}`);
+  }
   if (passes.some((pass) => pass.pending)) {
     console.log("warning: scan budget reached before EOF; run again to finish the backfill");
   }
@@ -5950,6 +6556,8 @@ async function runDaemon(config, store, parentPid) {
     watchRoots: () => scanner.watchRoots(),
     cloudStatus: () => cloud.status(),
     stats: () => scanner.stats(),
+    quotas: () => store.listQuotas(),
+    recordQuota: (snapshot) => store.upsertQuota(snapshot),
     scan: (source) => {
       void scanNow(source);
     },
@@ -6073,6 +6681,7 @@ async function runDemoServer(config) {
     watchRoots: () => watchRoots,
     cloudStatus: () => demoCloud,
     stats: () => ({ events: events.length, lastEventAt }),
+    quotas: () => generateDemoQuotas(Date.now()),
     scan: () => {
     },
     sync: null

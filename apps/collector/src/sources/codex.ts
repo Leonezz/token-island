@@ -13,7 +13,8 @@
 import { existsSync, promises as fs, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { UsageEvent } from '@token-island/core';
+import type { QuotaSnapshot, UsageEvent } from '@token-island/core';
+import { parseCodexRateLimits } from '../quotas.js';
 import { readLinesFromOffset } from '../stream.js';
 import { decompressZstdFile } from '../zstd.js';
 import type { DiscoveredFile, FileScanInput, FileScanResult, JsonlSourceSpec, SourceContext } from './types.js';
@@ -198,13 +199,26 @@ function applyTurnContext(state: CodexParserState, payload: Record<string, unkno
   if (agentRole) state.agent = agentRole;
 }
 
+function recordQuotaSnapshot(
+  quotas: Map<string, QuotaSnapshot>,
+  snapshot: QuotaSnapshot | null,
+): void {
+  if (!snapshot) return;
+  const existing = quotas.get(snapshot.id);
+  if (!existing || snapshot.updatedAt >= existing.updatedAt) {
+    quotas.set(snapshot.id, snapshot);
+  }
+}
+
 function handleLine(
   line: Buffer,
   state: CodexParserState,
   filePath: string,
   offsetAfter: number,
+  fallbackTs: number,
   ctx: SourceContext,
   events: UsageEvent[],
+  quotas: Map<string, QuotaSnapshot>,
 ): void {
   const hasMeta = line.indexOf(SESSION_META_MARKER) !== -1;
   const hasTurn = !hasMeta && line.indexOf(TURN_CONTEXT_MARKER) !== -1;
@@ -232,6 +246,11 @@ function handleLine(
   }
   if (!hasTokenCount || type !== 'event_msg' || payload.type !== 'token_count') return;
 
+  const eventTs = parseTimestamp(parsed.timestamp);
+  if (payload.rate_limits !== undefined) {
+    recordQuotaSnapshot(quotas, parseCodexRateLimits(payload.rate_limits, eventTs ?? fallbackTs));
+  }
+
   const info = isRecord(payload.info) ? payload.info : null;
   if (!info) return;
   const lastUsage = isRecord(info.last_token_usage) ? info.last_token_usage : null;
@@ -250,7 +269,7 @@ function handleLine(
 
   const counts = normalizeUsage(raw);
   if (sumTokens(counts) <= 0) return;
-  const ts = parseTimestamp(parsed.timestamp);
+  const ts = eventTs;
   if (ts === null) return;
 
   const ordinal = Number(parsed.ordinal);
@@ -298,11 +317,12 @@ export async function scanCodexFile(input: FileScanInput): Promise<FileScanResul
   if (isCompressedCodexFile(file.path)) {
     const state = emptyState();
     const events: UsageEvent[] = [];
+    const quotas = new Map<string, QuotaSnapshot>();
     const seen = new Set<string>();
     const decompressed = await decompressZstdFile(file.path);
     parseLinesFromBuffer(decompressed.data, (line, nextOffset) => {
       const before = events.length;
-      handleLine(line, state, file.path, nextOffset, ctx, events);
+      handleLine(line, state, file.path, nextOffset, file.mtimeMs, ctx, events, quotas);
       if (events.length === before) return;
       const event = events[events.length - 1];
       if (!event) return;
@@ -315,11 +335,13 @@ export async function scanCodexFile(input: FileScanInput): Promise<FileScanResul
       size: file.size,
       mtimeMs: file.mtimeMs,
       more: false,
+      ...(quotas.size > 0 ? { quotas: [...quotas.values()] } : {}),
     };
   }
 
   const state = loadParserState(input.priorParserState);
   const events: UsageEvent[] = [];
+  const quotas = new Map<string, QuotaSnapshot>();
   const seen = new Set<string>();
   const read = await readLinesFromOffset(file.path, {
     start: startOffsetFor(file, input.prior),
@@ -327,7 +349,7 @@ export async function scanCodexFile(input: FileScanInput): Promise<FileScanResul
     sizeHint: file.size,
     onLine: (line, nextOffset) => {
       const before = events.length;
-      handleLine(line, state, file.path, nextOffset, ctx, events);
+      handleLine(line, state, file.path, nextOffset, file.mtimeMs, ctx, events, quotas);
       if (events.length === before) return;
       // Cheap per-file dedupe guard for rewritten duplicate lines.
       const event = events[events.length - 1];
@@ -343,6 +365,7 @@ export async function scanCodexFile(input: FileScanInput): Promise<FileScanResul
     mtimeMs: file.mtimeMs,
     more: read.more,
     parserState: JSON.stringify(state),
+    ...(quotas.size > 0 ? { quotas: [...quotas.values()] } : {}),
   };
 }
 
@@ -531,6 +554,56 @@ export async function discoverCodexFiles(codexRoot: string, cutoffMs: number): P
   const out = [...discovered.values()];
   out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   return out;
+}
+
+/**
+ * Reads the most recent uncompressed Codex rollout files backwards to seed the
+ * latest `rate_limits` snapshot when a user's `file_state` is already at EOF.
+ */
+export async function bootstrapCodexQuotas(codexRoot: string, maxFiles = 3): Promise<QuotaSnapshot[]> {
+  const sessionsDir = path.join(codexRoot, 'sessions');
+  if (!existsSync(sessionsDir)) return [];
+  const recentCutoff = new Date(Date.now() - 14 * 86_400_000).toISOString().slice(0, 10);
+  const candidates: Array<{ path: string; mtimeMs: number }> = [];
+  await walkCodexDir(sessionsDir, recentCutoff, async (filePath) => {
+    if (!filePath.endsWith('.jsonl')) return;
+    try {
+      const stat = await fs.stat(filePath);
+      if (stat.isFile()) candidates.push({ path: filePath, mtimeMs: Math.floor(stat.mtimeMs) });
+    } catch {
+      // Ignore vanishing files.
+    }
+  });
+  if (candidates.length === 0) return [];
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+  const quotas = new Map<string, QuotaSnapshot>();
+  for (const candidate of candidates.slice(0, Math.max(1, maxFiles))) {
+    let text: string;
+    try {
+      text = await fs.readFile(candidate.path, 'utf8');
+    } catch {
+      continue;
+    }
+    const lines = text.split('\n');
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const rawLine = lines[i];
+      if (!rawLine || !rawLine.includes('"rate_limits"')) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawLine);
+      } catch {
+        continue;
+      }
+      if (!isRecord(parsed) || parsed.type !== 'event_msg') continue;
+      const payload = isRecord(parsed.payload) ? parsed.payload : null;
+      if (!payload || payload.type !== 'token_count' || payload.rate_limits === undefined) continue;
+      const ts = parseTimestamp(parsed.timestamp) ?? candidate.mtimeMs;
+      recordQuotaSnapshot(quotas, parseCodexRateLimits(payload.rate_limits, ts));
+      break;
+    }
+  }
+  return [...quotas.values()];
 }
 
 export const codexSource: JsonlSourceSpec = {
