@@ -471,7 +471,7 @@ export function renderCollectorDashboardHtml(options: { version: string; demo: b
 
     <section class="card" id="quotasSection" style="display:none;margin-bottom:16px">
       <div class="card-label" style="margin-bottom:2px">
-        <span>Official Agent Quotas <span style="font-weight:400;color:var(--ink-faint)">(local-only)</span></span>
+        <span>Official Agent Quotas <span style="font-weight:400;color:var(--ink-faint)">(remaining · local-only)</span></span>
         <span class="mono" id="quotasUpdated" style="color:var(--ink-faint)"></span>
       </div>
       <div class="quota-grid" id="quotasGrid"></div>
@@ -781,15 +781,17 @@ export function renderCollectorDashboardHtml(options: { version: string; demo: b
           const dotColor = SOURCE_COLOR[q.source] || 'var(--blue)';
           const planBadge = q.plan ? '<span class="pill mono">' + esc(String(q.plan).toUpperCase()) + '</span>' : '';
           const winsHtml = (q.windows || []).map((w) => {
-            const pct = Math.max(0, Math.min(100, Number(w.usedPercent || 0)));
-            const barColor = pct >= 85 ? 'var(--red)' : pct >= 60 ? 'var(--amber)' : 'var(--teal)';
+            const used = Math.max(0, Math.min(100, Number(w.usedPercent || 0)));
+            const rem = Math.max(0, Math.min(100, 100 - used));
+            const barColor = rem <= 15 ? 'var(--red)' : rem <= 40 ? 'var(--amber)' : 'var(--teal)';
+            const fillWidth = rem > 0 ? Math.max(2, Math.round(rem)) : 0;
             const resetStr = w.resetsAt ? ('resets ' + fmtCountdown(w.resetsAt, now)) : '';
             return '<div class="quota-win">' +
               '<div class="quota-win-row">' +
               '<span class="mono" style="font-weight:600">' + esc(w.label || w.id) + ' <span style="color:var(--ink-faint);font-weight:400">' + esc(resetStr) + '</span></span>' +
-              '<span class="mono" style="font-weight:700;color:' + barColor + '">' + esc(fmtQuotaPct(pct)) + '</span>' +
+              '<span class="mono" style="font-weight:700;color:' + barColor + '">' + esc(fmtQuotaPct(rem) + ' left') + '</span>' +
               '</div>' +
-              '<div class="quota-track"><div class="quota-fill" style="width:' + Math.max(2, Math.round(pct)) + '%;background:' + barColor + '"></div></div>' +
+              '<div class="quota-track"><div class="quota-fill" style="width:' + fillWidth + '%;background:' + barColor + '"></div></div>' +
               '</div>';
           }).join('');
           const creditsHtml = q.credits && (q.credits.unlimited || q.credits.balance !== null)

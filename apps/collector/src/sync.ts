@@ -29,11 +29,27 @@ interface SyncedDaysCache {
   days: Record<string, string>;
 }
 
+function sortedModelsTuple(models: Record<string, number> | undefined): Array<[string, number]> | null {
+  if (!models) return null;
+  const entries = Object.entries(models)
+    .filter(([, tokens]) => Number.isFinite(tokens) && tokens > 0)
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  return entries.length > 0 ? entries : null;
+}
+
 function dayFingerprint(day: CloudDay): string {
-  const models = day.models
-    ? Object.entries(day.models)
-        .filter(([, tokens]) => Number.isFinite(tokens) && tokens > 0)
+  const models = sortedModelsTuple(day.models);
+  const projects = day.projects
+    ? Object.entries(day.projects)
+        .filter(([, entry]) => entry && entry.totalTokens > 0)
         .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+        .map(([name, entry]) => [
+          name,
+          entry.totalTokens,
+          Math.round(entry.costUsd * 1e6) / 1e6,
+          entry.messages,
+          sortedModelsTuple(entry.models),
+        ])
     : undefined;
   return JSON.stringify([
     day.inputTokens,
@@ -45,7 +61,8 @@ function dayFingerprint(day: CloudDay): string {
     day.unpricedTokens,
     Math.round(day.costUsd * 1e6) / 1e6,
     day.messages,
-    models ?? null,
+    models,
+    projects && projects.length > 0 ? projects : null,
   ]);
 }
 

@@ -200,7 +200,7 @@ async function runOnce(config: LoadedConfig, store: Store): Promise<number> {
   );
   if (quotas.length > 0) {
     const quotaText = quotas
-      .map((q) => `${q.label} [${q.windows.map((w) => `${w.label}:${Math.round(w.usedPercent)}%`).join(', ')}]`)
+      .map((q) => `${q.label} [${q.windows.map((w) => `${w.label}:${Math.round(Math.max(0, 100 - w.usedPercent))}% left`).join(', ')}]`)
       .join(' · ');
     console.log(`quotas: ${quotaText}`);
   }

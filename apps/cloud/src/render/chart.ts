@@ -9,7 +9,7 @@
  * axis labels and self-contained themeable styling.
  */
 
-import { formatCost, normalizeModelId } from '@token-island/core';
+import { formatCost, normalizeModelId, truncateLabel } from '@token-island/core';
 import type { ChartSeries, ModelStat } from '../stats.js';
 import {
   chartHeader,
@@ -56,8 +56,14 @@ export interface ChartOptions {
   width?: unknown;
   height?: unknown;
   idPrefix?: string;
+  project?: string | null;
   /** `false` hides the built-in header (used by dashboard cards with their own title). */
   header?: unknown;
+}
+
+function chartTitleWithProject(baseTitle: string, project?: string | null): string {
+  if (!project || project.trim().length === 0) return baseTitle;
+  return `${truncateLabel(project.trim(), 26)} · ${baseTitle}`;
 }
 
 interface ChartDimensions {
@@ -226,6 +232,7 @@ function renderLineChart(
   theme: SvgTheme,
   idPrefix: string,
   showHeader: boolean,
+  project?: string | null,
 ): string {
   const { width, height } = dimensions;
   const daily = series.daily;
@@ -234,7 +241,13 @@ function renderLineChart(
   const empty = daily.length === 0 || rawMax <= 0;
 
   const body: string[] = [
-    headerFor({ showHeader, theme, width, title: 'Daily Tokens', detail: chartSummary(series) }),
+    headerFor({
+      showHeader,
+      theme,
+      width,
+      title: chartTitleWithProject('Daily Tokens', project),
+      detail: chartSummary(series),
+    }),
   ];
 
   if (empty) {
@@ -244,7 +257,7 @@ function renderLineChart(
       height,
       theme,
       idPrefix,
-      title: 'Token Island · daily tokens',
+      title: `Token Island · ${chartTitleWithProject('daily tokens', project)}`,
       description: 'No daily token data has been synced yet.',
       body: body.join(''),
       framed: showHeader,
@@ -306,7 +319,7 @@ function renderLineChart(
     height,
     theme,
     idPrefix,
-    title: `Token Island · daily tokens (last ${n} days)`,
+    title: `Token Island · ${chartTitleWithProject(`daily tokens (last ${n} days)`, project)}`,
     description: `Telemetry line chart of daily token usage for the last ${n} days: ${tokensLabel(
       series.totalTokens,
     )} tokens in total, about ${formatCost(series.totalCost, { approx: true })} estimated spend.`,
@@ -325,6 +338,7 @@ function renderBarChart(
   theme: SvgTheme,
   idPrefix: string,
   showHeader: boolean,
+  project?: string | null,
 ): string {
   const { width, height } = dimensions;
   const daily = series.daily;
@@ -333,7 +347,13 @@ function renderBarChart(
   const empty = daily.length === 0 || rawMax <= 0;
 
   const body: string[] = [
-    headerFor({ showHeader, theme, width, title: 'Daily Tokens', detail: chartSummary(series) }),
+    headerFor({
+      showHeader,
+      theme,
+      width,
+      title: chartTitleWithProject('Daily Tokens', project),
+      detail: chartSummary(series),
+    }),
   ];
 
   if (empty) {
@@ -343,7 +363,7 @@ function renderBarChart(
       height,
       theme,
       idPrefix,
-      title: 'Token Island · daily tokens',
+      title: `Token Island · ${chartTitleWithProject('daily tokens', project)}`,
       description: 'No daily token data has been synced yet.',
       body: body.join(''),
       framed: showHeader,
@@ -403,7 +423,7 @@ function renderBarChart(
     height,
     theme,
     idPrefix,
-    title: `Token Island · daily tokens (last ${n} days)`,
+    title: `Token Island · ${chartTitleWithProject(`daily tokens (last ${n} days)`, project)}`,
     description: `Telemetry bar chart of daily token usage for the last ${n} days: ${tokensLabel(
       series.totalTokens,
     )} tokens in total.`,
@@ -425,13 +445,20 @@ function renderHeatmap(
   theme: SvgTheme,
   idPrefix: string,
   showHeader: boolean,
+  project?: string | null,
 ): string {
   const { width, height } = dimensions;
   const daily = series.daily;
   const values = daily.map((day) => day.totalTokens);
   const rawMax = values.reduce((max, value) => Math.max(max, value), 0);
   const body: string[] = [
-    headerFor({ showHeader, theme, width, title: 'Activity Calendar', detail: chartSummary(series) }),
+    headerFor({
+      showHeader,
+      theme,
+      width,
+      title: chartTitleWithProject('Activity Calendar', project),
+      detail: chartSummary(series),
+    }),
   ];
 
   if (daily.length === 0 || rawMax <= 0) {
@@ -441,7 +468,7 @@ function renderHeatmap(
       height,
       theme,
       idPrefix,
-      title: 'Token Island · daily activity calendar',
+      title: `Token Island · ${chartTitleWithProject('daily activity calendar', project)}`,
       description: 'No daily activity has been synced yet.',
       body: body.join(''),
       framed: showHeader,
@@ -555,7 +582,7 @@ function renderHeatmap(
     height,
     theme,
     idPrefix,
-    title: `Token Island · daily activity calendar (${daily.length} days)`,
+    title: `Token Island · ${chartTitleWithProject(`daily activity calendar (${daily.length} days)`, project)}`,
     description: `Heatmap of daily token usage from ${firstDate}: ${tokensLabel(series.totalTokens)} tokens in total.`,
     body: body.join(''),
     framed: showHeader,
@@ -572,6 +599,7 @@ function renderModelsChart(
   theme: SvgTheme,
   idPrefix: string,
   showHeader: boolean,
+  project?: string | null,
 ): string {
   const { width, height } = dimensions;
   const models: ModelStat[] = series.models.slice(0, 5);
@@ -581,7 +609,7 @@ function renderModelsChart(
       showHeader,
       theme,
       width,
-      title: 'Top Models',
+      title: chartTitleWithProject('Top Models', project),
       detail: `${tokensLabel(total)} tokens`,
     }),
   ];
@@ -593,7 +621,7 @@ function renderModelsChart(
       height,
       theme,
       idPrefix,
-      title: 'Token Island · top models',
+      title: `Token Island · ${chartTitleWithProject('top models', project)}`,
       description: 'No model data has been synced yet.',
       body: body.join(''),
       framed: showHeader,
@@ -668,7 +696,7 @@ function renderModelsChart(
     height,
     theme,
     idPrefix,
-    title: `Token Island · top models (${models.length})`,
+    title: `Token Island · ${chartTitleWithProject(`top models (${models.length})`, project)}`,
     description: `Horizontal bar chart of top models by token usage: ${models
       .map((model) => `${model.model} ${tokensLabel(model.totalTokens)}`)
       .join(', ')}.`,
@@ -689,14 +717,14 @@ export function renderChart(series: ChartSeries, options: ChartOptions = {}): st
   const showHeader = options.header !== false;
   switch (type) {
     case 'bar':
-      return renderBarChart(series, dimensions, theme, idPrefix, showHeader);
+      return renderBarChart(series, dimensions, theme, idPrefix, showHeader, options.project);
     case 'heatmap':
-      return renderHeatmap(series, dimensions, theme, idPrefix, showHeader);
+      return renderHeatmap(series, dimensions, theme, idPrefix, showHeader, options.project);
     case 'models':
-      return renderModelsChart(series, dimensions, theme, idPrefix, showHeader);
+      return renderModelsChart(series, dimensions, theme, idPrefix, showHeader, options.project);
     case 'line':
     default:
-      return renderLineChart(series, dimensions, theme, idPrefix, showHeader);
+      return renderLineChart(series, dimensions, theme, idPrefix, showHeader, options.project);
   }
 }
 
@@ -707,17 +735,21 @@ export function renderUnknownChart(options: ChartOptions = {}): string {
   const idPrefix = options.idPrefix ?? 'ti-chart-unknown';
   const cx = Math.round(dimensions.width / 2);
   const cy = Math.round(dimensions.height / 2);
+  const heading = options.project ? 'Project not found' : 'Unknown user';
+  const subtext = options.project
+    ? 'No Token Island telemetry synced for this project yet.'
+    : 'No Token Island profile exists for this username yet.';
   const body =
     headerFor({
       showHeader: options.header !== false,
       theme,
       width: dimensions.width,
-      title: 'Token Island',
+      title: options.project ? chartTitleWithProject('Token Island', options.project) : 'Token Island',
       detail: '',
     }) +
-    svgText('Unknown user', { x: cx, y: cy - 4, size: 14, weight: 600, paint: 'inkDim', align: 'center' }, theme) +
+    svgText(heading, { x: cx, y: cy - 4, size: 14, weight: 600, paint: 'inkDim', align: 'center' }, theme) +
     svgText(
-      'No Token Island profile exists for this username yet.',
+      subtext,
       { x: cx, y: cy + 16, size: 11.5, weight: 400, paint: 'inkFaint', align: 'center' },
       theme,
     );
@@ -726,8 +758,8 @@ export function renderUnknownChart(options: ChartOptions = {}): string {
     height: dimensions.height,
     theme,
     idPrefix,
-    title: 'Token Island · unknown user',
-    description: 'No Token Island account exists for this user.',
+    title: `Token Island · ${heading.toLowerCase()}`,
+    description: subtext,
     body,
   });
 }

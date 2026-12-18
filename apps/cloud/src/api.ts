@@ -44,7 +44,13 @@ import { renderBadge, renderUnknownBadge, type BadgeOptions } from './render/bad
 import { renderCard, renderUnknownCard } from './render/card.js';
 import { pageTheme, renderDashboardPage, renderLandingPage, renderNotFoundPage } from './render/pages.js';
 import { parseSvgTheme, parseIntParam } from './render/tokens.js';
-import { chartSeries, computeUserStats, publicStatsJson, type UserStats } from './stats.js';
+import {
+  chartSeries,
+  computeUserStats,
+  projectStats,
+  publicStatsJson,
+  type UserStats,
+} from './stats.js';
 import {
   DuplicateUsernameError,
   type AuthenticatedPrincipal,
@@ -118,7 +124,7 @@ const CORS_HEADERS: Record<string, string> = {
 };
 
 const HTML_CSP =
-  "default-src 'none'; img-src data: https:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; " +
+  "default-src 'none'; img-src 'self' data: https:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; " +
   "font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 const SVG_CACHE = 'public, max-age=300, s-maxage=300';
@@ -876,7 +882,12 @@ async function handleRevokeDevice(request: Request, env: AppEnv): Promise<Respon
   return jsonResponse(200, { ok: true, deviceId, revoked });
 }
 
-async function handlePublicStats(request: Request, env: AppEnv, rawUsername: string): Promise<Response> {
+async function handlePublicStats(
+  request: Request,
+  env: AppEnv,
+  rawUsername: string,
+  params: URLSearchParams,
+): Promise<Response> {
   const username = decodePathSegment(rawUsername);
   if (!USERNAME_PATTERN.test(username)) {
     throw new HttpError(404, 'not_found', 'user not found');
@@ -885,7 +896,21 @@ async function handlePublicStats(request: Request, env: AppEnv, rawUsername: str
   if (!loaded || !(await canReadUserAsset(request, env, loaded.user, 'json'))) {
     throw new HttpError(404, 'not_found', `no user named "${username}"`);
   }
-  return jsonResponse(200, publicStatsJson(loaded.stats, { now: nowOf(env), timezone: loaded.timezone }));
+  const now = nowOf(env);
+  const rawProject = params.get('project')?.trim() ?? '';
+  let stats: UserStats = loaded.stats;
+  if (rawProject) {
+    const scoped = projectStats(loaded.stats, rawProject, { now, timezone: loaded.timezone });
+    if (!scoped) {
+      throw new HttpError(
+        404,
+        'project_not_found',
+        `no project matching "${rawProject}" for user "${username}"`,
+      );
+    }
+    stats = scoped;
+  }
+  return jsonResponse(200, publicStatsJson(stats, { now, timezone: loaded.timezone }));
 }
 
 // ---------------------------------------------------------------------------
@@ -925,6 +950,8 @@ async function handleUserGet(
   const validUsername = USERNAME_PATTERN.test(username);
   const loaded = validUsername ? await loadUserAndStats(env, username) : null;
 
+  const rawProject = params.get('project')?.trim() ?? '';
+
   if (asset === undefined) {
     const allowed = loaded ? await canReadUserAsset(request, env, loaded.user, 'page') : false;
     if (!loaded || !allowed) {
@@ -949,29 +976,45 @@ async function handleUserGet(
         now,
         timezone: loaded.timezone,
         serverUptimeSec,
+        selectedProject: rawProject || undefined,
       }),
     );
   }
 
   const svgAllowed = loaded ? await canReadUserAsset(request, env, loaded.user, 'svg') : false;
-  const stats = loaded && svgAllowed ? loaded.stats : null;
   const userTimezone = loaded?.timezone;
+  const baseStats = loaded && svgAllowed ? loaded.stats : null;
+  const scopedStats =
+    baseStats && rawProject
+      ? projectStats(baseStats, rawProject, { now, timezone: userTimezone })
+      : baseStats;
+  const missingProject = Boolean(baseStats && rawProject && !scopedStats);
   const cacheHeader =
     loaded && loaded.user.visibility !== 'public' ? 'private, no-store' : SVG_CACHE;
 
   if (asset === 'badge.svg') {
+    const rawDays = params.get('days')?.trim() ?? '';
+    const daysOpt: BadgeOptions['days'] =
+      rawDays === 'all' ? 'all' : rawDays.length > 0 ? parseIntParam(rawDays, 30, 1, 365) : undefined;
     const badgeOptions: BadgeOptions = {
       metric: params.get('metric') ?? undefined,
       theme,
       label: params.get('label'),
-      days: parseIntParam(params.get('days'), 30, 1, 365),
+      days: daysOpt,
       style: params.get('style') === 'flat-square' ? 'flat-square' : 'flat',
       now,
       timezone: userTimezone,
       idPrefix: 'ti-badge',
     };
-    if (!stats) return svgResponse(request, 404, renderUnknownBadge(badgeOptions), SVG_CACHE_UNKNOWN);
-    return svgResponse(request, 200, renderBadge(stats, badgeOptions), cacheHeader);
+    if (!scopedStats) {
+      return svgResponse(
+        request,
+        404,
+        renderUnknownBadge({ ...badgeOptions, value: missingProject ? 'no project' : undefined }),
+        SVG_CACHE_UNKNOWN,
+      );
+    }
+    return svgResponse(request, 200, renderBadge(scopedStats, badgeOptions), cacheHeader);
   }
 
   if (asset === 'chart.svg') {
@@ -981,10 +1024,11 @@ async function handleUserGet(
       days: parseIntParam(params.get('days'), 30, 7, 365),
       width: params.get('width') ?? undefined,
       height: params.get('height') ?? undefined,
+      project: scopedStats?.project ?? (missingProject ? rawProject : undefined),
       idPrefix: 'ti-chart',
     };
-    if (!stats) return svgResponse(request, 404, renderUnknownChart(chartOptions), SVG_CACHE_UNKNOWN);
-    const series = chartSeries(stats, chartOptions.days, { now, timezone: userTimezone });
+    if (!scopedStats) return svgResponse(request, 404, renderUnknownChart(chartOptions), SVG_CACHE_UNKNOWN);
+    const series = chartSeries(scopedStats, chartOptions.days, { now, timezone: userTimezone });
     return svgResponse(request, 200, renderChart(series, chartOptions), cacheHeader);
   }
 
@@ -994,10 +1038,11 @@ async function handleUserGet(
       width: params.get('width') ?? undefined,
       now,
       timezone: userTimezone,
+      project: scopedStats?.project ?? (missingProject ? rawProject : undefined),
       idPrefix: 'ti-card',
     };
-    if (!stats) return svgResponse(request, 404, renderUnknownCard(cardOptions), SVG_CACHE_UNKNOWN);
-    return svgResponse(request, 200, renderCard(stats, cardOptions), cacheHeader);
+    if (!scopedStats) return svgResponse(request, 404, renderUnknownCard(cardOptions), SVG_CACHE_UNKNOWN);
+    return svgResponse(request, 200, renderCard(scopedStats, cardOptions), cacheHeader);
   }
 
   throw new HttpError(404, 'not_found', `no asset named "${asset}"`);
@@ -1041,7 +1086,7 @@ async function handleGet(request: Request, env: AppEnv, url: URL, path: string):
     return handleMeSummary(request, env);
   }
   if (path.startsWith('/api/v1/u/')) {
-    return handlePublicStats(request, env, path.slice('/api/v1/u/'.length));
+    return handlePublicStats(request, env, path.slice('/api/v1/u/'.length), params);
   }
   if (path.startsWith('/api/')) {
     throw new HttpError(404, 'not_found', `no API route for ${path}`);

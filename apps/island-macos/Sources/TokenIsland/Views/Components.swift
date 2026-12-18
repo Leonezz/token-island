@@ -595,9 +595,9 @@ struct EmptyStateLine: View {
 
 // MARK: Official Agent Quota Views
 
-private func quotaAccentColor(for usedPercent: Double) -> Color {
-    if usedPercent >= 85 { return DS.Palette.red }
-    if usedPercent >= 60 { return DS.Palette.amber }
+private func quotaAccentColor(for remainingPercent: Double) -> Color {
+    if remainingPercent <= 15 { return DS.Palette.red }
+    if remainingPercent <= 40 { return DS.Palette.amber }
     return DS.Palette.teal
 }
 
@@ -620,16 +620,21 @@ struct QuotaCompactStrip: View {
                             .foregroundColor(DS.Palette.ink)
 
                         ForEach(quota.windows.prefix(2)) { win in
-                            let tone = quotaAccentColor(for: win.usedPercent)
+                            let rem = win.remainingPercent
+                            let tone = quotaAccentColor(for: rem)
                             HStack(spacing: 3) {
                                 Text(win.label)
                                     .font(DS.Typography.mono(10.5, weight: .regular))
                                     .foregroundColor(DS.Palette.inkFaint)
-                                Text(Fmt.quotaPercent(win.usedPercent))
+                                Text(Fmt.quotaPercent(rem))
                                     .font(DS.Typography.mono(11, weight: .semibold))
                                     .foregroundColor(tone)
                             }
                         }
+
+                        Text("left")
+                            .font(DS.Typography.sans(10, weight: .regular))
+                            .foregroundColor(DS.Palette.inkFaint)
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
@@ -701,7 +706,8 @@ struct QuotaSnapshotCard: View {
             }
 
             ForEach(quota.windows) { win in
-                let tone = quotaAccentColor(for: win.usedPercent)
+                let rem = win.remainingPercent
+                let tone = quotaAccentColor(for: rem)
                 let resetLabel = Fmt.countdown(win.resetsAt, now: now)
                 HStack(spacing: 8) {
                     Text(win.label)
@@ -710,8 +716,8 @@ struct QuotaSnapshotCard: View {
                         .frame(width: 34, alignment: .leading)
 
                     GeometryReader { proxy in
-                        let ratio = CGFloat(min(1, max(0, win.usedPercent / 100.0)))
-                        let fillWidth = win.usedPercent > 0 ? max(4, proxy.size.width * ratio) : 0
+                        let ratio = CGFloat(min(1, max(0, rem / 100.0)))
+                        let fillWidth = rem > 0 ? max(4, proxy.size.width * ratio) : 0
                         ZStack(alignment: .leading) {
                             Capsule().fill(DS.Palette.inset)
                             if fillWidth > 0 {
@@ -721,10 +727,10 @@ struct QuotaSnapshotCard: View {
                     }
                     .frame(height: 6)
 
-                    Text(Fmt.quotaPercent(win.usedPercent))
-                        .font(DS.Typography.mono(11.5, weight: .semibold))
+                    Text("\(Fmt.quotaPercent(rem)) left")
+                        .font(DS.Typography.mono(11, weight: .semibold))
                         .foregroundColor(tone)
-                        .frame(width: 42, alignment: .trailing)
+                        .frame(width: 66, alignment: .trailing)
 
                     Text(resetLabel.isEmpty ? "—" : resetLabel)
                         .font(DS.Typography.mono(10.5, weight: .regular))

@@ -3,7 +3,7 @@
  * `NodeStore` (`node:sqlite`) and `D1Store` (Cloudflare D1).
  */
 
-import type { CloudDay } from '@token-island/core';
+import type { CloudDay, CloudProjectDay } from '@token-island/core';
 import type {
   DeviceRecord,
   OAuthDeviceSession,
@@ -15,8 +15,8 @@ import type {
 export const UPSERT_AGGREGATED_DAY_SQL = `
   INSERT INTO days (
     username, date, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-    reasoning_tokens, total_tokens, unpriced_tokens, cost_usd, messages, models_json, updated_at
-  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    reasoning_tokens, total_tokens, unpriced_tokens, cost_usd, messages, models_json, projects_json, updated_at
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   ON CONFLICT(username, date) DO UPDATE SET
     input_tokens = excluded.input_tokens,
     output_tokens = excluded.output_tokens,
@@ -28,14 +28,15 @@ export const UPSERT_AGGREGATED_DAY_SQL = `
     cost_usd = excluded.cost_usd,
     messages = excluded.messages,
     models_json = excluded.models_json,
+    projects_json = excluded.projects_json,
     updated_at = excluded.updated_at
 `;
 
 export const UPSERT_DEVICE_DAY_SQL = `
   INSERT INTO device_days (
     username, device_id, date, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-    reasoning_tokens, total_tokens, unpriced_tokens, cost_usd, messages, models_json, updated_at
-  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    reasoning_tokens, total_tokens, unpriced_tokens, cost_usd, messages, models_json, projects_json, updated_at
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   ON CONFLICT(username, device_id, date) DO UPDATE SET
     input_tokens = excluded.input_tokens,
     output_tokens = excluded.output_tokens,
@@ -47,6 +48,7 @@ export const UPSERT_DEVICE_DAY_SQL = `
     cost_usd = excluded.cost_usd,
     messages = excluded.messages,
     models_json = excluded.models_json,
+    projects_json = excluded.projects_json,
     updated_at = excluded.updated_at
 `;
 
@@ -114,6 +116,62 @@ export function serializeModels(day: CloudDay): string | null {
   return JSON.stringify(Object.fromEntries(entries));
 }
 
+export function parseProjects(raw: unknown): Record<string, CloudProjectDay> | undefined {
+  if (typeof raw !== 'string' || raw.length === 0) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    const out: Record<string, CloudProjectDay> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+      const rec = value as Record<string, unknown>;
+      const totalTokens = toInt(rec.totalTokens);
+      const messages = toInt(rec.messages);
+      if (totalTokens <= 0 && messages <= 0) continue;
+      const entry: CloudProjectDay = {
+        totalTokens,
+        costUsd: toReal(rec.costUsd),
+        messages,
+      };
+      if (rec.models && typeof rec.models === 'object' && !Array.isArray(rec.models)) {
+        const models: Record<string, number> = {};
+        for (const [mKey, mVal] of Object.entries(rec.models as Record<string, unknown>)) {
+          if (typeof mVal === 'number' && Number.isFinite(mVal) && mVal > 0) models[mKey] = mVal;
+        }
+        if (Object.keys(models).length > 0) entry.models = models;
+      }
+      out[key] = entry;
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function serializeProjects(day: CloudDay): string | null {
+  if (!day.projects) return null;
+  const entries = Object.entries(day.projects)
+    .filter(([, p]) => p && (p.totalTokens > 0 || p.messages > 0))
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  if (entries.length === 0) return null;
+  const normalized: Record<string, CloudProjectDay> = {};
+  for (const [name, p] of entries) {
+    const out: CloudProjectDay = {
+      totalTokens: Math.trunc(p.totalTokens),
+      costUsd: Math.round(p.costUsd * 1e6) / 1e6,
+      messages: Math.trunc(p.messages),
+    };
+    if (p.models) {
+      const mEntries = Object.entries(p.models)
+        .filter(([, count]) => Number.isFinite(count) && count > 0)
+        .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+      if (mEntries.length > 0) out.models = Object.fromEntries(mEntries);
+    }
+    normalized[name] = out;
+  }
+  return JSON.stringify(normalized);
+}
+
 export function isSameDayPayload(existing: StoredDay, incoming: CloudDay): boolean {
   return (
     existing.inputTokens === incoming.inputTokens &&
@@ -125,7 +183,8 @@ export function isSameDayPayload(existing: StoredDay, incoming: CloudDay): boole
     existing.unpricedTokens === incoming.unpricedTokens &&
     existing.costUsd === incoming.costUsd &&
     existing.messages === incoming.messages &&
-    serializeModels(existing) === serializeModels(incoming)
+    serializeModels(existing) === serializeModels(incoming) &&
+    serializeProjects(existing) === serializeProjects(incoming)
   );
 }
 
@@ -191,6 +250,8 @@ export function rowToDay(row: Record<string, unknown>): StoredDay {
   };
   const models = parseModels(row.models_json);
   if (models) day.models = models;
+  const projects = parseProjects(row.projects_json);
+  if (projects) day.projects = projects;
   return day;
 }
 
@@ -235,6 +296,33 @@ export function rollupDeviceDayRows(rows: readonly Record<string, unknown>[]): C
         merged[model] = (merged[model] ?? 0) + count;
       }
       acc.models = merged;
+    }
+
+    if (slice.projects) {
+      const mergedProjects = acc.projects ?? {};
+      for (const [projectName, pSlice] of Object.entries(slice.projects)) {
+        const existing = mergedProjects[projectName];
+        if (!existing) {
+          mergedProjects[projectName] = {
+            totalTokens: pSlice.totalTokens,
+            costUsd: pSlice.costUsd,
+            messages: pSlice.messages,
+            ...(pSlice.models ? { models: { ...pSlice.models } } : {}),
+          };
+          continue;
+        }
+        existing.totalTokens += pSlice.totalTokens;
+        existing.costUsd = Math.round((existing.costUsd + pSlice.costUsd) * 1e6) / 1e6;
+        existing.messages += pSlice.messages;
+        if (pSlice.models) {
+          const m = existing.models ?? {};
+          for (const [model, count] of Object.entries(pSlice.models)) {
+            m[model] = (m[model] ?? 0) + count;
+          }
+          existing.models = m;
+        }
+      }
+      acc.projects = mergedProjects;
     }
   }
 

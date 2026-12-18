@@ -378,6 +378,10 @@ struct QuotaWindow: Codable, Identifiable {
     var windowMinutes: Int?
     var resetsAt: Double?
 
+    var remainingPercent: Double {
+        min(100, max(0, 100 - usedPercent))
+    }
+
     init(
         id: String = "",
         label: String = "",

@@ -53,7 +53,8 @@ export interface BadgeOptions {
   metric?: unknown;
   theme?: unknown;
   label?: string | null;
-  days?: unknown;
+  value?: string | null;
+  days?: number | 'all' | string;
   style?: unknown;
   now?: number;
   timezone?: string;
@@ -78,6 +79,7 @@ interface BadgeSpec {
   value: string;
   title: string;
   detail: string;
+  subject: string;
   accent: PaintRole;
   icon: IconKind;
 }
@@ -85,10 +87,12 @@ interface BadgeSpec {
 function metricSpec(stats: UserStats, options: BadgeOptions): BadgeSpec {
   const metric = parseBadgeMetric(options.metric);
   const now = options.now ?? Date.now();
-  const days = Math.min(365, Math.max(1, Math.round(Number(options.days ?? 30)) || 30));
-  const window = windowTotals(stats, days, { now, timezone: options.timezone });
-  const windowLabel = days === 1 ? 'the last day' : `the last ${days} days`;
+  const useAllTime = options.days === 'all' || (options.days === undefined && Boolean(stats.project));
+  const days = useAllTime ? 365 : Math.min(365, Math.max(1, Math.round(Number(options.days ?? 30)) || 30));
+  const window = useAllTime ? stats.totals : windowTotals(stats, days, { now, timezone: options.timezone });
+  const windowLabel = useAllTime ? 'all time' : days === 1 ? 'the last day' : `the last ${days} days`;
   const statusLive = stats.lastSyncAt !== null && now - stats.lastSyncAt < 86_400_000;
+  const subject = stats.project ? stats.project : `@${stats.username}`;
 
   let defaultLabel: string;
   let value: string;
@@ -148,8 +152,9 @@ function metricSpec(stats: UserStats, options: BadgeOptions): BadgeSpec {
     metric,
     label: displayLabel,
     value,
-    title: `${displayLabel}: ${value} · @${stats.username}`,
+    title: `${displayLabel}: ${value} · ${subject}`,
     detail,
+    subject,
     accent: metric === 'status' ? (statusLive ? 'teal' : 'inkDim') : METRIC_ACCENTS[metric],
     icon: metric,
   };
@@ -257,7 +262,7 @@ function renderBadgeSvg(params: {
     idPrefix: params.idPrefix,
     defs,
     title: spec.title,
-    description: `Token Island badge for @user: ${spec.detail}.`,
+    description: `Token Island badge for ${spec.subject}: ${spec.detail}.`,
     body: body.join(''),
     background: null,
   });
@@ -275,14 +280,19 @@ export function renderBadge(stats: UserStats, options: BadgeOptions = {}): strin
 export function renderUnknownBadge(options: BadgeOptions = {}): string {
   const theme = parseSvgTheme(options.theme);
   const value =
-    typeof options.label === 'string' && options.label.trim() ? options.label.trim() : 'no data';
+    typeof options.value === 'string' && options.value.trim()
+      ? options.value.trim()
+      : typeof options.label === 'string' && options.label.trim()
+        ? options.label.trim()
+        : 'no data';
   return renderBadgeSvg({
     spec: {
       metric: 'tokens',
       label: 'token-island',
       value,
       title: `token-island: ${value}`,
-      detail: 'unknown user: no Token Island account exists for this user yet',
+      detail: 'unknown user or project: no matching Token Island telemetry exists yet',
+      subject: 'unknown',
       accent: 'inkDim',
       icon: 'unknown',
     },
