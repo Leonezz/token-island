@@ -34,6 +34,7 @@ export interface CardOptions {
   now?: number;
   timezone?: string;
   idPrefix?: string;
+  project?: string | null;
 }
 
 const CARD_HEIGHT = 240;
@@ -44,7 +45,9 @@ function cardWidth(raw: unknown): number {
 }
 
 function avatarInitial(stats: UserStats): string {
-  const source = stats.displayName || stats.username;
+  const source = stats.project
+    ? (stats.project.split('/').pop() || stats.project)
+    : (stats.displayName || stats.username);
   return (source.replace(/^@/, '').charAt(0) || '?').toUpperCase();
 }
 
@@ -158,6 +161,11 @@ export function renderCard(stats: UserStats, options: CardOptions = {}): string 
   const totalLabel = tokensLabel(totalTokens);
   const spendLabel = costLabel(stats.totals.costUsd);
   const username = truncateLabel(stats.username, 28);
+  const projectName = stats.project ? truncateLabel(stats.project, 28) : null;
+  const headingTitle = projectName ?? `@${username}`;
+  const headingSub = projectName
+    ? `by @${truncateLabel(stats.username, 20)} · Project Telemetry`
+    : 'AI Coding Agent Telemetry';
   const syncText = stats.lastSyncAt ? `Synced ${relativeTime(stats.lastSyncAt, now)}` : 'Not synced yet';
   const isLive = stats.lastSyncAt !== null && now - stats.lastSyncAt < 86_400_000;
 
@@ -187,9 +195,9 @@ export function renderCard(stats: UserStats, options: CardOptions = {}): string 
       { x: PAD + avatarSize / 2, y: 42.5, size: 17, weight: 700, paint: 'teal', align: 'center' },
       theme,
     ),
-    svgText(`@${username}`, { x: PAD + avatarSize + 12, y: 34, size: 15, weight: 700, paint: 'ink' }, theme),
+    svgText(headingTitle, { x: PAD + avatarSize + 12, y: 34, size: 15, weight: 700, paint: 'ink' }, theme),
     svgText(
-      'AI Coding Agent Telemetry',
+      headingSub,
       { x: PAD + avatarSize + 12, y: 51, size: 11.5, weight: 400, paint: 'inkDim' },
       theme,
     ),
@@ -294,12 +302,20 @@ export function renderCard(stats: UserStats, options: CardOptions = {}): string 
     height: CARD_HEIGHT,
     theme,
     idPrefix,
-    title: `@${stats.username} · Token Island profile card`,
-    description: `Token Island profile card for @${stats.username}: ${tokensLabel(
-      totalTokens,
-    )} tokens, about ${costLabel(stats.totals.costUsd)} estimated spend, ${stats.streak.current} day streak, ${
-      stats.activeDays
-    } active days.`,
+    title: projectName
+      ? `${projectName} · Token Island project card`
+      : `@${stats.username} · Token Island profile card`,
+    description: projectName
+      ? `Token Island project card for ${projectName} (@${stats.username}): ${tokensLabel(
+          totalTokens,
+        )} tokens, about ${costLabel(stats.totals.costUsd)} estimated spend, ${stats.streak.current} day streak, ${
+          stats.activeDays
+        } active days.`
+      : `Token Island profile card for @${stats.username}: ${tokensLabel(
+          totalTokens,
+        )} tokens, about ${costLabel(stats.totals.costUsd)} estimated spend, ${stats.streak.current} day streak, ${
+          stats.activeDays
+        } active days.`,
     body: body.join(''),
     background: null,
   });
@@ -311,11 +327,15 @@ export function renderUnknownCard(options: CardOptions = {}): string {
   const idPrefix = options.idPrefix ?? 'ti-card-unknown';
   const cx = Math.round(width / 2);
   const cy = Math.round(CARD_HEIGHT / 2);
+  const heading = options.project ? 'Project not found' : 'Unknown user';
+  const subtext = options.project
+    ? 'No synced Token Island telemetry exists for this project yet.'
+    : 'No Token Island profile exists for this username yet.';
   const body = [
     telemetryPanel({ x: 0, y: 0, width, height: CARD_HEIGHT, theme, fill: 'surface', border: 'borderHi', radius: 12 }),
-    svgText('Unknown user', { x: cx, y: cy - 4, size: 15, weight: 600, paint: 'inkDim', align: 'center' }, theme),
+    svgText(heading, { x: cx, y: cy - 4, size: 15, weight: 600, paint: 'inkDim', align: 'center' }, theme),
     svgText(
-      'No Token Island profile exists for this username yet.',
+      subtext,
       { x: cx, y: cy + 16, size: 12, weight: 400, paint: 'inkFaint', align: 'center' },
       theme,
     ),
@@ -325,8 +345,8 @@ export function renderUnknownCard(options: CardOptions = {}): string {
     height: CARD_HEIGHT,
     theme,
     idPrefix,
-    title: 'Token Island · unknown user',
-    description: 'No Token Island account exists for this user.',
+    title: `Token Island · ${heading.toLowerCase()}`,
+    description: subtext,
     body,
     background: null,
   });

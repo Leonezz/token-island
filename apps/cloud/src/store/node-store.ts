@@ -20,6 +20,7 @@ import {
   rowToOAuthSession,
   rowToUser,
   serializeModels,
+  serializeProjects,
   toInt,
   UPSERT_AGGREGATED_DAY_SQL,
   UPSERT_DEVICE_DAY_SQL,
@@ -156,6 +157,14 @@ const MIGRATIONS: Migration[] = [
       );
 
       UPDATE meta SET value = '2', updated_at = 0 WHERE key = 'schema_version';
+    `,
+  },
+  {
+    version: 3,
+    up: `
+      ALTER TABLE days ADD COLUMN projects_json TEXT;
+      ALTER TABLE device_days ADD COLUMN projects_json TEXT;
+      UPDATE meta SET value = '3', updated_at = 0 WHERE key = 'schema_version';
     `,
   },
 ];
@@ -439,6 +448,7 @@ export class NodeStore implements CloudStore {
           day.costUsd,
           day.messages,
           serializeModels(day),
+          serializeProjects(day),
           now,
         );
       }
@@ -463,6 +473,7 @@ export class NodeStore implements CloudStore {
           day.costUsd,
           day.messages,
           serializeModels(day),
+          serializeProjects(day),
           now,
         );
       }

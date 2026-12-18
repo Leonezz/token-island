@@ -47,4 +47,14 @@ test('demo cloud days are ascending and cost positive', () => {
   assert.deepEqual(days.map((d) => d.date), sorted.map((d) => d.date));
   assert.ok(days.some((d) => d.costUsd > 0));
   assert.ok(days.every((d) => d.models && Object.keys(d.models).length > 0));
+  assert.ok(
+    days.every((d) => {
+      if (!d.projects) return false;
+      const entries = Object.values(d.projects);
+      return (
+        entries.length > 0 &&
+        entries.some((p) => p.totalTokens > 0 && p.messages > 0 && p.models && Object.keys(p.models).length > 0)
+      );
+    }),
+  );
 });

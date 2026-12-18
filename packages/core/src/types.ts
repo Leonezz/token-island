@@ -225,6 +225,15 @@ export interface Summary {
   quotas?: QuotaSnapshot[];
 }
 
+/** Per-project aggregate inside a `CloudDay`. */
+export interface CloudProjectDay {
+  totalTokens: number;
+  costUsd: number;
+  messages: number;
+  /** model id -> total tokens within this project on that day. */
+  models?: Record<string, number>;
+}
+
 /** Daily aggregate as uploaded to the cloud.  No prompts, no paths, no session ids. */
 export interface CloudDay extends TokenCounts {
   date: string;
@@ -233,6 +242,8 @@ export interface CloudDay extends TokenCounts {
   messages: number;
   /** model id -> total tokens (optional, used by the "top model" badge). */
   models?: Record<string, number>;
+  /** project id (e.g. `owner/repo` or folder name) -> per-project rollup (optional). */
+  projects?: Record<string, CloudProjectDay>;
 }
 
 /** Aggregated breakdown row as produced by a storage layer before shares are computed. */

@@ -19,6 +19,8 @@ import {
 } from '@token-island/core';
 import {
   chartSeries,
+  projectStats,
+  resolveProjectMatch,
   windowModels,
   windowTotals,
   type ModelStat,
@@ -644,6 +646,23 @@ table.data .model code { font-size: 12.5px; overflow: hidden; text-overflow: ell
 .notfound-card h1 { margin: 0 0 10px; font-size: 22px; font-weight: 700; }
 .notfound-card p { margin: 0 0 18px; font-size: 14px; color: var(--ink-dim); }
 .notfound-card .codeblock { margin-bottom: 18px; text-align: left; }
+.proj-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 14px; }
+.proj-toolbar label { font-size: 12.5px; font-weight: 600; color: var(--ink-dim); }
+.proj-select {
+  min-width: 240px;
+  max-width: 100%;
+  padding: 6px 10px;
+  border: 1px solid var(--border-hi);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--ink);
+  font-family: ${TELEMETRY_FONT_MONO};
+  font-size: 12.5px;
+}
+.proj-subhead { margin: 28px 0 12px; }
+.proj-subhead h3 { margin: 0 0 6px; font-size: 17px; font-weight: 700; letter-spacing: -0.015em; }
+.proj-subhead p { margin: 0; font-size: 13.5px; color: var(--ink-dim); }
+.btn-xs { padding: 4px 9px; font-size: 11.5px; border-radius: 6px; }
 `;
 
 const PAGE_SCRIPT = `
@@ -707,6 +726,89 @@ const PAGE_SCRIPT = `
         }
       });
     })(rangeButtons[r]);
+  }
+
+  var projRoot = document.getElementById('embed-project');
+  var projSelect = document.getElementById('embedProjectSelect');
+  if (projRoot) {
+    var projBase = projRoot.getAttribute('data-project-embed-base') || '';
+    var projUser = encodeURIComponent(projRoot.getAttribute('data-project-user') || '');
+    function updateProjectEmbed(projectName) {
+      if (!projectName) return;
+      var encProj = encodeURIComponent(projectName);
+      var pBase = projBase + '/u/' + projUser;
+      var relBase = '/u/' + projUser;
+      var badges = [
+        { id: 'snippet-proj-tokens', kind: 'badge:tokens', alt: projectName + ' built with', url: pBase + '/badge.svg?project=' + encProj + '&metric=tokens&label=built%20with&theme=auto', rel: relBase + '/badge.svg?project=' + encProj + '&metric=tokens&label=built%20with&theme=auto', h: '24' },
+        { id: 'snippet-proj-cost', kind: 'badge:cost', alt: projectName + ' spend', url: pBase + '/badge.svg?project=' + encProj + '&metric=cost&theme=auto', rel: relBase + '/badge.svg?project=' + encProj + '&metric=cost&theme=auto', h: '24' },
+        { id: 'snippet-proj-messages', kind: 'badge:messages', alt: projectName + ' turns', url: pBase + '/badge.svg?project=' + encProj + '&metric=messages&theme=auto', rel: relBase + '/badge.svg?project=' + encProj + '&metric=messages&theme=auto', h: '24' },
+        { id: 'snippet-proj-model', kind: 'badge:model', alt: projectName + ' top model', url: pBase + '/badge.svg?project=' + encProj + '&metric=model&theme=auto', rel: relBase + '/badge.svg?project=' + encProj + '&metric=model&theme=auto', h: '24' },
+      ];
+      for (var bi = 0; bi < badges.length; bi += 1) {
+        var b = badges[bi];
+        var pre = document.getElementById(b.id);
+        if (pre) pre.textContent = '<img alt="' + b.alt + '" src="' + b.url + '" height="' + b.h + '" />';
+        var box = document.querySelector('[data-proj-preview="' + b.kind + '"]');
+        if (box) {
+          var img = document.createElement('img');
+          img.alt = b.alt;
+          img.src = b.rel;
+          img.height = 24;
+          box.innerHTML = '';
+          box.appendChild(img);
+        }
+      }
+      var wide = [
+        { id: 'snippet-proj-card', kind: 'card', alt: projectName + ' project card', url: pBase + '/card.svg?project=' + encProj + '&theme=auto', rel: relBase + '/card.svg?project=' + encProj + '&theme=auto', w: '520', h: '240' },
+        { id: 'snippet-proj-bar', kind: 'chart:bar', alt: projectName + ' daily tokens', url: pBase + '/chart.svg?project=' + encProj + '&type=bar&days=30&theme=auto', rel: relBase + '/chart.svg?project=' + encProj + '&type=bar&days=30&theme=auto', w: '760', h: '220' },
+        { id: 'snippet-proj-models', kind: 'chart:models', alt: projectName + ' models', url: pBase + '/chart.svg?project=' + encProj + '&type=models&days=30&theme=auto', rel: relBase + '/chart.svg?project=' + encProj + '&type=models&days=30&theme=auto', w: '760', h: '250' },
+      ];
+      for (var wi = 0; wi < wide.length; wi += 1) {
+        var item = wide[wi];
+        var wPre = document.getElementById(item.id);
+        if (wPre) wPre.textContent = '<img alt="' + item.alt + '" src="' + item.url + '" width="' + item.w + '" height="' + item.h + '" />';
+        var wBox = document.querySelector('[data-proj-preview="' + item.kind + '"]');
+        if (wBox) {
+          var wImg = document.createElement('img');
+          wImg.alt = item.alt;
+          wImg.src = item.rel;
+          wImg.style.width = '100%';
+          wImg.style.height = 'auto';
+          wBox.innerHTML = '';
+          wBox.appendChild(wImg);
+        }
+      }
+      var linkTarget = pBase + '?project=' + encProj + '#embed-project';
+      var mdPre = document.getElementById('snippet-project-markdown');
+      if (mdPre) {
+        mdPre.textContent =
+          '[![built with](' + pBase + '/badge.svg?project=' + encProj + '&metric=tokens&label=built%20with&theme=auto)](' + linkTarget + ')\\n' +
+          '[![spend](' + pBase + '/badge.svg?project=' + encProj + '&metric=cost&theme=auto)](' + linkTarget + ')\\n' +
+          '[![turns](' + pBase + '/badge.svg?project=' + encProj + '&metric=messages&theme=auto)](' + linkTarget + ')\\n' +
+          '[![top model](' + pBase + '/badge.svg?project=' + encProj + '&metric=model&theme=auto)](' + linkTarget + ')\\n\\n' +
+          '[![Project card](' + pBase + '/card.svg?project=' + encProj + '&theme=auto)](' + linkTarget + ')\\n' +
+          '[![Project daily tokens](' + pBase + '/chart.svg?project=' + encProj + '&type=bar&days=30&theme=auto)](' + linkTarget + ')\\n' +
+          '[![Project models](' + pBase + '/chart.svg?project=' + encProj + '&type=models&days=30&theme=auto)](' + linkTarget + ')';
+      }
+      var apiLink = document.getElementById('projApiLink');
+      if (apiLink) apiLink.setAttribute('href', '/api/v1/u/' + projUser + '?project=' + encProj);
+    }
+    if (projSelect) {
+      projSelect.addEventListener('change', function () {
+        updateProjectEmbed(projSelect.value);
+      });
+    }
+    var pickButtons = document.querySelectorAll('[data-select-project]');
+    for (var pi = 0; pi < pickButtons.length; pi += 1) {
+      (function (btn) {
+        btn.addEventListener('click', function () {
+          var chosen = btn.getAttribute('data-select-project');
+          if (!chosen) return;
+          if (projSelect) projSelect.value = chosen;
+          updateProjectEmbed(chosen);
+        });
+      })(pickButtons[pi]);
+    }
   }
 })();
 `;
@@ -955,6 +1057,7 @@ export interface DashboardPageOptions {
   now?: number;
   timezone?: string;
   serverUptimeSec?: number;
+  selectedProject?: string;
 }
 
 function statCard(label: string, value: string, sub: string, accentClass = ''): string {
@@ -1020,6 +1123,50 @@ function sourcesTable(stats: UserStats): string {
   );
 }
 
+function projectsSection(stats: UserStats): string {
+  if (stats.projects.length === 0) return '';
+  const rows = stats.projects
+    .slice(0, 12)
+    .map((row) => {
+      const encProj = encodeURIComponent(row.project);
+      return (
+        '<tr>' +
+        '<td><span class="model"><span class="swatch" style="background:' +
+        escapeHtml(row.color) +
+        '"></span><code>' +
+        escapeHtml(row.project) +
+        '</code></span></td>' +
+        `<td class="num">${escapeHtml(formatTokens(row.totalTokens))}</td>` +
+        `<td class="num">${escapeHtml(formatCost(row.costUsd, { approx: true }))}</td>` +
+        `<td class="num">${escapeHtml(formatTokens(row.messages))}</td>` +
+        `<td class="num">${escapeHtml(formatPercent(row.share))}</td>` +
+        '<td><div class="share-bar"><span style="width:' +
+        Math.max(1.5, row.share * 100).toFixed(1) +
+        '%;background:' +
+        escapeHtml(row.color) +
+        '"></span></div></td>' +
+        `<td class="num"><a class="btn btn-xs" href="#embed-project" data-select-project="${escapeHtml(row.project)}" title="Generate README badge for ${escapeHtml(row.project)}">Embed ↗</a>` +
+        ` <a class="btn btn-xs" href="/u/${encodeURIComponent(stats.username)}/badge.svg?project=${encProj}&amp;metric=tokens&amp;label=built%20with&amp;theme=auto" target="_blank" rel="noopener noreferrer">SVG</a></td>` +
+        '</tr>'
+      );
+    })
+    .join('');
+  return (
+    '<section class="chart-stack" id="projects">' +
+    '<div class="panel panel-card">' +
+    '<div class="panel-card-head">' +
+    '<div><h3>Projects</h3><p class="hint">All-time synced project rollups · pick any project to embed its README badge</p></div>' +
+    `<span class="hint">${stats.projects.length} ${stats.projects.length === 1 ? 'project' : 'projects'}</span>` +
+    '</div>' +
+    '<div style="overflow-x:auto">' +
+    '<table class="data"><thead><tr><th>Project</th><th class="num">Tokens</th><th class="num">Est. spend</th><th class="num">Turns</th><th class="num">Share</th><th></th><th class="num">README</th></tr></thead>' +
+    `<tbody>${rows}</tbody></table>` +
+    '</div>' +
+    '</div>' +
+    '</section>'
+  );
+}
+
 function uptimeSection(stats: UserStats, now: number, serverUptimeSec: number, timezone?: string): string {
   const totalBars = 60;
   const series = chartSeries(stats, totalBars, { now, timezone });
@@ -1073,7 +1220,171 @@ function uptimeSection(stats: UserStats, now: number, serverUptimeSec: number, t
   );
 }
 
-function embedSection(stats: UserStats, theme: SvgTheme, baseUrl: string): string {
+function projectEmbedSubsection(params: {
+  stats: UserStats;
+  theme: SvgTheme;
+  baseUrl: string;
+  now: number;
+  timezone?: string;
+  selectedProject?: string;
+}): string {
+  const { stats, theme, baseUrl, now, timezone, selectedProject } = params;
+  const user = encodeURIComponent(stats.username);
+  const base = `${baseUrl}/u/${user}`;
+  const matchedKey = selectedProject ? resolveProjectMatch(stats, selectedProject) : null;
+  const activeKey = matchedKey ?? stats.projects[0]?.project ?? null;
+  const scoped = activeKey ? projectStats(stats, activeKey, { now, timezone }) : null;
+  const previewStats: UserStats = scoped ?? { ...stats, project: `${stats.username}/my-project` };
+  const activeName = activeKey ?? `${stats.username}/my-project`;
+  const encProj = encodeURIComponent(activeName);
+  const projLink = `${base}?project=${encProj}#embed-project`;
+
+  const selectorHtml =
+    stats.projects.length > 0
+      ? '<div class="proj-toolbar">' +
+        '<label for="embedProjectSelect">Project:</label>' +
+        '<select id="embedProjectSelect" class="proj-select">' +
+        stats.projects
+          .map(
+            (p) =>
+              `<option value="${escapeHtml(p.project)}"${p.project === activeName ? ' selected' : ''}>${escapeHtml(p.project)} (${escapeHtml(formatTokens(p.totalTokens))})</option>`,
+          )
+          .join('') +
+        '</select>' +
+        `<a class="btn btn-xs" id="projApiLink" href="/api/v1/u/${user}?project=${encProj}">JSON API</a>` +
+        '</div>'
+      : '<p class="hint" style="margin-bottom:12px">Sync with the latest Collector to populate your per-project dropdown; replace <code>' +
+        escapeHtml(activeName) +
+        '</code> with your project name (or <code>owner/repo</code>).</p>';
+
+  const projBadges: Array<{
+    metric: BadgeMetric;
+    snippetId: string;
+    label: string;
+    hint: string;
+    extraQuery: string;
+  }> = [
+    {
+      metric: 'tokens',
+      snippetId: 'snippet-proj-tokens',
+      label: 'Project tokens ("built with")',
+      hint: 'all-time project tokens (add &days=30 for rolling window)',
+      extraQuery: '&label=built%20with',
+    },
+    {
+      metric: 'cost',
+      snippetId: 'snippet-proj-cost',
+      label: 'Project est. spend',
+      hint: 'all-time estimated spend',
+      extraQuery: '',
+    },
+    {
+      metric: 'messages',
+      snippetId: 'snippet-proj-messages',
+      label: 'Project agent turns',
+      hint: 'all-time assistant turns',
+      extraQuery: '',
+    },
+    {
+      metric: 'model',
+      snippetId: 'snippet-proj-model',
+      label: 'Project top model',
+      hint: 'most used model in project',
+      extraQuery: '',
+    },
+  ];
+
+  const badgeCards = projBadges
+    .map((b) => {
+      const snippet = `<img alt="${activeName} ${b.metric}" src="${base}/badge.svg?project=${encProj}&metric=${b.metric}${b.extraQuery}&theme=auto" height="24" />`;
+      return (
+        '<div class="panel embed-item"><div class="embed-head"><span>' +
+        escapeHtml(b.label) +
+        '</span><span style="font-weight:400;color:var(--ink-faint)">' +
+        escapeHtml(b.hint) +
+        '</span></div>' +
+        `<div class="embed-preview" data-proj-preview="badge:${b.metric}">${renderBadge(previewStats, {
+          metric: b.metric,
+          label: b.metric === 'tokens' ? 'built with' : undefined,
+          theme,
+          idPrefix: `dash-proj-badge-${b.metric}`,
+        })}</div>` +
+        snippetBlock(b.snippetId, snippet) +
+        '</div>'
+      );
+    })
+    .join('');
+
+  const cardSnippet = `<img alt="${activeName} project card" src="${base}/card.svg?project=${encProj}&theme=auto" width="520" height="240" />`;
+  const barSnippet = `<img alt="${activeName} daily tokens" src="${base}/chart.svg?project=${encProj}&type=bar&days=30&theme=auto" width="760" height="220" />`;
+  const modelsSnippet = `<img alt="${activeName} models" src="${base}/chart.svg?project=${encProj}&type=models&days=30&theme=auto" width="760" height="250" />`;
+
+  const projMarkdown =
+    `[![built with](${base}/badge.svg?project=${encProj}&metric=tokens&label=built%20with&theme=auto)](${projLink})\n` +
+    `[![spend](${base}/badge.svg?project=${encProj}&metric=cost&theme=auto)](${projLink})\n` +
+    `[![turns](${base}/badge.svg?project=${encProj}&metric=messages&theme=auto)](${projLink})\n` +
+    `[![top model](${base}/badge.svg?project=${encProj}&metric=model&theme=auto)](${projLink})\n\n` +
+    `[![Project card](${base}/card.svg?project=${encProj}&theme=auto)](${projLink})\n` +
+    `[![Project daily tokens](${base}/chart.svg?project=${encProj}&type=bar&days=30&theme=auto)](${projLink})\n` +
+    `[![Project models](${base}/chart.svg?project=${encProj}&type=models&days=30&theme=auto)](${projLink})`;
+
+  const projSeries = chartSeries(previewStats, 30, { now, timezone });
+
+  return (
+    `<div id="embed-project" data-project-embed-base="${escapeHtml(baseUrl)}" data-project-user="${escapeHtml(stats.username)}" data-project-theme="${escapeHtml(theme)}">` +
+    '<div class="proj-subhead"><h3>Project README Widgets</h3>' +
+    `<p>Embed per-project telemetry directly in a repository README using <code>?project=&lt;name&gt;</code> (matches full <code>owner/repo</code> or unique repo short name).</p></div>` +
+    selectorHtml +
+    `<div class="embed-grid">${badgeCards}</div>` +
+    '<div class="embed-grid" style="margin-top:14px">' +
+    '<div class="panel embed-item"><div class="embed-head"><span>Project telemetry card (520×240)</span></div>' +
+    `<div class="embed-preview wide" data-proj-preview="card">${renderCard(previewStats, {
+      theme,
+      width: 520,
+      now,
+      timezone,
+      idPrefix: 'dash-proj-card',
+    })}</div>` +
+    snippetBlock('snippet-proj-card', cardSnippet) +
+    '</div>' +
+    '<div class="panel embed-item"><div class="embed-head"><span>Project 30-day bar chart</span></div>' +
+    `<div class="embed-preview wide" data-proj-preview="chart:bar">${renderChart(projSeries, {
+      type: 'bar',
+      theme,
+      width: 760,
+      height: 210,
+      project: previewStats.project,
+      idPrefix: 'dash-proj-bar',
+    })}</div>` +
+    snippetBlock('snippet-proj-bar', barSnippet) +
+    '</div>' +
+    '<div class="panel embed-item"><div class="embed-head"><span>Project model breakdown</span></div>' +
+    `<div class="embed-preview wide" data-proj-preview="chart:models">${renderChart(projSeries, {
+      type: 'models',
+      theme,
+      width: 760,
+      height: 240,
+      project: previewStats.project,
+      idPrefix: 'dash-proj-models',
+    })}</div>` +
+    snippetBlock('snippet-proj-models', modelsSnippet) +
+    '</div>' +
+    '</div>' +
+    '<div class="panel markdown-block"><div class="embed-head"><span>Project Markdown bundle</span></div>' +
+    snippetBlock('snippet-project-markdown', projMarkdown) +
+    '</div>' +
+    '</div>'
+  );
+}
+
+function embedSection(
+  stats: UserStats,
+  theme: SvgTheme,
+  baseUrl: string,
+  now: number,
+  timezone?: string,
+  selectedProject?: string,
+): string {
   const user = encodeURIComponent(stats.username);
   const base = `${baseUrl}/u/${user}`;
   const metrics: Array<{ metric: BadgeMetric; label: string; hint: string }> = [
@@ -1183,13 +1494,15 @@ function embedSection(stats: UserStats, theme: SvgTheme, baseUrl: string): strin
     '<div class="panel markdown-block"><div class="embed-head"><span>Complete Markdown bundle (all 7 badges + charts + card)</span></div>' +
     snippetBlock('snippet-markdown', markdown) +
     '</div>' +
+    projectEmbedSubsection({ stats, theme, baseUrl, now, timezone, selectedProject }) +
     '<div class="panel markdown-block params-table-wrap">' +
     '<div class="embed-head"><span>Query parameters & customization</span></div>' +
     '<table class="params-table"><thead><tr><th>Endpoint</th><th>Parameter</th><th>Values & Notes</th></tr></thead><tbody>' +
     '<tr><td><code>/badge.svg</code></td><td><code>metric</code></td><td><code>tokens</code>, <code>cost</code>, <code>streak</code>, <code>messages</code>, <code>day</code>, <code>model</code>, <code>status</code></td></tr>' +
-    '<tr><td><code>/badge.svg</code></td><td><code>style</code>, <code>days</code>, <code>label</code></td><td><code>style=flat|flat-square</code> · <code>days=1..365</code> (for tokens/cost) · <code>label=custom+text</code></td></tr>' +
+    '<tr><td><code>/badge.svg</code></td><td><code>style</code>, <code>days</code>, <code>label</code></td><td><code>style=flat|flat-square</code> · <code>days=1..365|all</code> (projects default to <code>all</code>; user badges default to <code>30</code>) · <code>label=custom+text</code></td></tr>' +
     '<tr><td><code>/chart.svg</code></td><td><code>type</code>, <code>days</code></td><td><code>type=line|bar|heatmap|models</code> · <code>days=7..365</code> · optional <code>width</code> (320–1200) &amp; <code>height</code> (120–400)</td></tr>' +
     '<tr><td><code>/card.svg</code></td><td><code>theme</code>, <code>width</code></td><td><code>theme=dark|light|auto</code> (works on all endpoints) · <code>width=420..760</code></td></tr>' +
+    '<tr><td>All SVG &amp; JSON</td><td><code>project</code></td><td><code>project=&lt;owner/repo&gt;</code> or unique repo short name (supported on <code>/badge.svg</code>, <code>/chart.svg</code>, <code>/card.svg</code>, <code>/api/v1/u/:user</code>)</td></tr>' +
     '</tbody></table>' +
     '</div></section>'
   );
@@ -1344,8 +1657,9 @@ export function renderDashboardPage(options: DashboardPageOptions): string {
     }) +
     '</div>' +
     '</section>' +
+    projectsSection(stats) +
     uptimeSection(stats, now, serverUptimeSec, options.timezone) +
-    embedSection(stats, theme, baseUrl) +
+    embedSection(stats, theme, baseUrl, now, options.timezone, options.selectedProject) +
     syncSection(stats, baseUrl, now) +
     '</main>' +
     siteFooter(theme, stats.username);

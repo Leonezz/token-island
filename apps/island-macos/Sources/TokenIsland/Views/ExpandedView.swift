@@ -531,7 +531,7 @@ struct ExpandedView: View {
 
                 Spacer()
 
-                Text(selectedDimension == .quotas ? "Official limits" : "Click row for details")
+                Text(selectedDimension == .quotas ? "Remaining quota" : "Click row for details")
                     .font(DS.Typography.sans(11, weight: .regular))
                     .foregroundColor(DS.Palette.inkFaint)
             }

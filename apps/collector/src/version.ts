@@ -14,7 +14,7 @@ function readVersion(): string {
   } catch {
     // Fall through to the static fallback: the collector must always start.
   }
-  return '0.5.8';
+  return '0.5.9';
 }
 
 export const VERSION: string = readVersion();

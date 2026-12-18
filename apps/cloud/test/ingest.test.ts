@@ -168,7 +168,7 @@ test('POST /api/v1/ingest validates the payload with JSON 400 errors', async () 
 
   const oversized = await request(server.baseUrl, '/api/v1/ingest', {
     method: 'POST',
-    body: JSON.stringify({ days: [], padding: 'x'.repeat(420 * 1024) }),
+    body: JSON.stringify({ days: [], padding: 'x'.repeat(1100 * 1024) }),
     headers: jsonHeaders(headers),
   });
   assert.equal(oversized.status, 413);
@@ -319,7 +319,7 @@ test('D1Store diff-upsert skips unchanged days and unchanged timezone writes', a
 
   const sqlite = new DatabaseSync(':memory:');
   const migrationsDir = resolve(dirname(fileURLToPath(import.meta.url)), '../migrations');
-  for (const file of ['0001_init.sql', '0002_multi_device_auth.sql']) {
+  for (const file of ['0001_init.sql', '0002_multi_device_auth.sql', '0003_project_breakdowns.sql']) {
     const sql = readFileSync(resolve(migrationsDir, file), 'utf8').replaceAll('--> statement-breakpoint', '');
     sqlite.exec(sql);
   }
@@ -390,6 +390,10 @@ test('D1Store diff-upsert skips unchanged days and unchanged timezone writes', a
     costUsd: 0.01,
     messages: 2,
     models: { 'claude-sonnet-4-6': 200, 'gpt-5.2-codex': 150 },
+    projects: {
+      'd1-diff/alpha': { totalTokens: 200, costUsd: 0.006, messages: 1, models: { 'claude-sonnet-4-6': 200 } },
+      'd1-diff/beta': { totalTokens: 150, costUsd: 0.004, messages: 1, models: { 'gpt-5.2-codex': 150 } },
+    },
   };
   const day2 = {
     date: '2026-12-15',
@@ -403,6 +407,9 @@ test('D1Store diff-upsert skips unchanged days and unchanged timezone writes', a
     costUsd: 0.02,
     messages: 4,
     models: { 'gemini-4-neon': 800 },
+    projects: {
+      'd1-diff/alpha': { totalTokens: 800, costUsd: 0.02, messages: 4, models: { 'gemini-4-neon': 800 } },
+    },
   };
 
   // First upsert: writes both days (device_days + days = 4 batch statements)
@@ -411,12 +418,42 @@ test('D1Store diff-upsert skips unchanged days and unchanged timezone writes', a
   assert.equal(r1.written, 2);
   assert.equal(batchWrites, 4);
 
-  // Second upsert with identical values (and reversed model key order): 0 writes!
+  // Second upsert with identical values (and reversed model/project key order): 0 writes!
   batchWrites = 0;
-  const day1Reordered = { ...day1, models: { 'gpt-5.2-codex': 150, 'claude-sonnet-4-6': 200 } };
+  const day1Reordered = {
+    ...day1,
+    models: { 'gpt-5.2-codex': 150, 'claude-sonnet-4-6': 200 },
+    projects: {
+      'd1-diff/beta': { totalTokens: 150, costUsd: 0.004, messages: 1, models: { 'gpt-5.2-codex': 150 } },
+      'd1-diff/alpha': { totalTokens: 200, costUsd: 0.006, messages: 1, models: { 'claude-sonnet-4-6': 200 } },
+    },
+  };
   const r2 = await store.upsertDays('d1-diff', [day1Reordered, day2], 3_000, { deviceId: 'dev_1' });
   assert.equal(r2.written, 0);
   assert.equal(batchWrites, 0);
+
+  // Multi-device additive merge preserves and sums per-project stats cleanly
+  batchWrites = 0;
+  const dev2Day1 = {
+    ...day1,
+    inputTokens: 50,
+    outputTokens: 50,
+    cacheReadTokens: 0,
+    totalTokens: 100,
+    costUsd: 0.005,
+    messages: 1,
+    models: { 'claude-sonnet-4-6': 100 },
+    projects: {
+      'd1-diff/alpha': { totalTokens: 100, costUsd: 0.005, messages: 1, models: { 'claude-sonnet-4-6': 100 } },
+    },
+  };
+  const rDev2 = await store.upsertDays('d1-diff', [dev2Day1], 3_500, { deviceId: 'dev_2' });
+  assert.equal(rDev2.written, 1);
+  const merged = await store.listDays('d1-diff');
+  const mergedDay1 = merged.find((d) => d.date === '2026-12-14');
+  assert.equal(mergedDay1?.projects?.['d1-diff/alpha']?.totalTokens, 300);
+  assert.equal(mergedDay1?.projects?.['d1-diff/alpha']?.messages, 2);
+  assert.equal(mergedDay1?.projects?.['d1-diff/beta']?.totalTokens, 150);
 
   // Update only day2: writes only day2 (device_days + days = 2 batch statements)
   batchWrites = 0;
@@ -432,4 +469,152 @@ test('D1Store diff-upsert skips unchanged days and unchanged timezone writes', a
   await store.setUserTimezone('d1-diff', 'Asia/Singapore', 6_000);
   assert.equal(runWrites, 1);
   sqlite.close();
+});
+
+test('project-level stats JSON, badges, cards, charts and profile embed section', async () => {
+  const user = await registerUser(server.baseUrl, 'proj-user');
+  const headers = bearer(user.apiKey);
+  const dates = recentDateKeys(45);
+  const oldDate = dates[0]!;
+  const recentDate = dates[dates.length - 1]!;
+
+  const ingest = await postJson(
+    server.baseUrl,
+    '/api/v1/ingest',
+    {
+      days: [
+        sampleDay(oldDate, {
+          inputTokens: 1_000,
+          outputTokens: 500,
+          cacheReadTokens: 0,
+          totalTokens: 1_500,
+          costUsd: 0.12,
+          messages: 4,
+          models: { 'claude-opus-4-6': 1_500 },
+          projects: {
+            'proj-user/token-island': {
+              totalTokens: 1_500,
+              costUsd: 0.12,
+              messages: 4,
+              models: { 'claude-opus-4-6': 1_500 },
+            },
+          },
+        }),
+        sampleDay(recentDate, {
+          inputTokens: 2_000,
+          outputTokens: 1_000,
+          cacheReadTokens: 2_000,
+          totalTokens: 5_000,
+          costUsd: 0.45,
+          messages: 10,
+          models: { 'claude-sonnet-4-6': 3_500, 'gpt-5.2-codex': 1_500 },
+          projects: {
+            'proj-user/token-island': {
+              totalTokens: 3_500,
+              costUsd: 0.3,
+              messages: 7,
+              models: { 'claude-sonnet-4-6': 3_500 },
+            },
+            'proj-user/other-app': {
+              totalTokens: 1_500,
+              costUsd: 0.15,
+              messages: 3,
+              models: { 'gpt-5.2-codex': 1_500 },
+            },
+          },
+        }),
+      ],
+    },
+    headers,
+  );
+  assert.equal(ingest.status, 200);
+
+  // Full user JSON includes projects summary list
+  const fullJson = await request(server.baseUrl, `/api/v1/u/${user.username}`);
+  assert.equal(fullJson.status, 200);
+  const fullProjects = fullJson.json.projects as Array<{ project: string; totalTokens: number }>;
+  assert.equal(fullProjects.length, 2);
+  assert.equal(fullProjects[0]?.project, 'proj-user/token-island');
+  assert.equal(fullProjects[0]?.totalTokens, 5_000);
+
+  // Project JSON supports exact owner/repo and short repo name
+  const projJson = await request(server.baseUrl, `/api/v1/u/${user.username}?project=token-island`);
+  assert.equal(projJson.status, 200);
+  assert.equal(projJson.json.project, 'proj-user/token-island');
+  assert.equal((projJson.json.totals as { totalTokens: number }).totalTokens, 5_000);
+  assert.equal((projJson.json.totals as { messages: number }).messages, 11);
+
+  const missingJson = await request(server.baseUrl, `/api/v1/u/${user.username}?project=does-not-exist`);
+  assert.equal(missingJson.status, 404);
+  assert.equal(missingJson.json.error.code, 'project_not_found');
+
+  // Project badges default to all-time (5,000), unless &days= is specified (3,500 in last 7d)
+  const badgeAll = await request(
+    server.baseUrl,
+    `/u/${user.username}/badge.svg?project=proj-user/token-island&metric=tokens&label=built+with`,
+  );
+  assert.equal(badgeAll.status, 200);
+  assert.match(badgeAll.text, /built with/);
+  assert.match(badgeAll.text, />5K</);
+
+  const badge7d = await request(
+    server.baseUrl,
+    `/u/${user.username}/badge.svg?project=proj-user/token-island&metric=tokens&days=7`,
+  );
+  assert.equal(badge7d.status, 200);
+  assert.match(badge7d.text, />3\.5K</);
+
+  const badgeCost = await request(
+    server.baseUrl,
+    `/u/${user.username}/badge.svg?project=proj-user/token-island&metric=cost`,
+  );
+  assert.equal(badgeCost.status, 200);
+  assert.match(badgeCost.text, /\$0\.42/);
+
+  const badgeMessages = await request(
+    server.baseUrl,
+    `/u/${user.username}/badge.svg?project=proj-user/token-island&metric=messages`,
+  );
+  assert.equal(badgeMessages.status, 200);
+  assert.match(badgeMessages.text, />11</);
+
+  const badgeModel = await request(
+    server.baseUrl,
+    `/u/${user.username}/badge.svg?project=proj-user/token-island&metric=model`,
+  );
+  assert.equal(badgeModel.status, 200);
+  assert.match(badgeModel.text, /claude-sonnet-4-6/);
+
+  const badgeMissing = await request(
+    server.baseUrl,
+    `/u/${user.username}/badge.svg?project=nonexistent`,
+  );
+  assert.equal(badgeMissing.status, 404);
+  assert.match(badgeMissing.text, /no project/);
+
+  // Project card & charts
+  const cardRes = await request(
+    server.baseUrl,
+    `/u/${user.username}/card.svg?project=proj-user/token-island`,
+  );
+  assert.equal(cardRes.status, 200);
+  assert.match(cardRes.text, /proj-user\/token-island/);
+  assert.match(cardRes.text, /Project Telemetry/);
+
+  const chartRes = await request(
+    server.baseUrl,
+    `/u/${user.username}/chart.svg?project=proj-user/token-island&type=models&days=30`,
+  );
+  assert.equal(chartRes.status, 200);
+  assert.match(chartRes.text, /proj-user\/token-island/);
+  assert.match(chartRes.text, /claude-sonnet-4-6/);
+
+  // Profile page renders Projects table and #embed-project section
+  const pageRes = await request(server.baseUrl, `/u/${user.username}`);
+  assert.equal(pageRes.status, 200);
+  assert.match(pageRes.text, /id="projects"/);
+  assert.match(pageRes.text, /id="embed-project"/);
+  assert.match(pageRes.text, /id="embedProjectSelect"/);
+  assert.match(pageRes.text, /proj-user\/token-island/);
+  assert.match(pageRes.text, /Project README Widgets/);
 });

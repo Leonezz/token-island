@@ -17,6 +17,7 @@ import {
   rowToOAuthSession,
   rowToUser,
   serializeModels,
+  serializeProjects,
   toInt,
   UPSERT_AGGREGATED_DAY_SQL,
   UPSERT_DEVICE_DAY_SQL,
@@ -298,6 +299,7 @@ export class D1Store implements CloudStore {
           day.costUsd,
           day.messages,
           serializeModels(day),
+          serializeProjects(day),
           now,
         ),
     );
@@ -333,6 +335,7 @@ export class D1Store implements CloudStore {
           day.costUsd,
           day.messages,
           serializeModels(day),
+          serializeProjects(day),
           now,
         ),
     );

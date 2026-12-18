@@ -10,6 +10,7 @@ import type {
   BreakdownAgg,
   BreakdownDetail,
   CloudDay,
+  CloudProjectDay,
   CollectorMeta,
   DailyPoint,
   HourPoint,
@@ -854,13 +855,15 @@ export class EventAggregator {
   }
 
   /** Daily rollups for the cloud sync, ascending by date. */
-  cloudDays(options: { maxDays?: number; includeModels?: boolean } = {}): CloudDay[] {
+  cloudDays(options: { maxDays?: number; includeModels?: boolean; includeProjects?: boolean } = {}): CloudDay[] {
     const includeModels = options.includeModels ?? true;
+    const includeProjects = options.includeProjects ?? true;
     const dates = this.activeDates();
     const selected = options.maxDays ? dates.slice(-Math.max(1, options.maxDays)) : dates;
     return selected.map<CloudDay>((date) => {
       const point = this.daily.get(date) as DailyPoint;
       const models = this.modelsByDate.get(date);
+      const cubes = includeProjects ? this.cubesByDate.get(date) : undefined;
       const day: CloudDay = {
         date,
         inputTokens: point.inputTokens,
@@ -877,6 +880,41 @@ export class EventAggregator {
         const modelMap: Record<string, number> = {};
         for (const [key, row] of models) modelMap[key] = row.totalTokens;
         day.models = modelMap;
+      }
+      if (includeProjects && cubes && cubes.size > 0) {
+        const projectAcc = new Map<string, { totalTokens: number; costUsd: number; messages: number; models: Map<string, number> }>();
+        for (const cell of cubes.values()) {
+          const projectName = cell.project.trim();
+          if (!projectName || cell.totalTokens <= 0) continue;
+          let entry = projectAcc.get(projectName);
+          if (!entry) {
+            entry = { totalTokens: 0, costUsd: 0, messages: 0, models: new Map() };
+            projectAcc.set(projectName, entry);
+          }
+          entry.totalTokens += cell.totalTokens;
+          entry.costUsd = Math.round((entry.costUsd + cell.costUsd) * 1e6) / 1e6;
+          entry.messages += cell.messages;
+          if (cell.model) {
+            entry.models.set(cell.model, (entry.models.get(cell.model) ?? 0) + cell.totalTokens);
+          }
+        }
+        if (projectAcc.size > 0) {
+          const projects: Record<string, CloudProjectDay> = {};
+          const sortedProjects = [...projectAcc.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+          for (const [name, entry] of sortedProjects) {
+            const pDay: CloudProjectDay = {
+              totalTokens: entry.totalTokens,
+              costUsd: entry.costUsd,
+              messages: entry.messages,
+            };
+            if (includeModels && entry.models.size > 0) {
+              const sortedModels = [...entry.models.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+              pDay.models = Object.fromEntries(sortedModels);
+            }
+            projects[name] = pDay;
+          }
+          day.projects = projects;
+        }
       }
       return day;
     });
@@ -1078,11 +1116,15 @@ export function emptySummary(range: Range, now = Date.now(), timezone?: string):
 /** Build cloud rollups directly from events. */
 export function buildCloudDays(
   events: Iterable<UsageEvent>,
-  options: { timezone?: string; maxDays?: number; includeModels?: boolean } = {},
+  options: { timezone?: string; maxDays?: number; includeModels?: boolean; includeProjects?: boolean } = {},
 ): CloudDay[] {
   const aggregator = new EventAggregator({ timezone: options.timezone });
   aggregator.addMany(events);
-  return aggregator.cloudDays({ maxDays: options.maxDays, includeModels: options.includeModels });
+  return aggregator.cloudDays({
+    maxDays: options.maxDays,
+    includeModels: options.includeModels,
+    includeProjects: options.includeProjects,
+  });
 }
 
 /** Latest-wins merge of cloud day rollups (local collector is the source of truth). */

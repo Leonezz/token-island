@@ -14,7 +14,7 @@ import {
   SOURCE_IDS,
   SOURCE_META,
 } from '@token-island/core';
-import type { CloudDay, SourceId, Streak, TokenCounts } from '@token-island/core';
+import type { CloudDay, CloudProjectDay, SourceId, Streak, TokenCounts } from '@token-island/core';
 import { modelColor } from './colors.js';
 import type { StoredDay, UserRecord } from './store/types.js';
 
@@ -47,10 +47,23 @@ export interface SourceStat {
   share: number;
 }
 
+export interface ProjectStat {
+  project: string;
+  totalTokens: number;
+  costUsd: number;
+  messages: number;
+  activeDays: number;
+  share: number;
+  color: string;
+  topModel: string | null;
+}
+
 export interface UserStats {
   username: string;
   displayName: string;
   timezone?: string;
+  /** Canonical project key when this snapshot is filtered to a single project. */
+  project?: string | null;
   createdAt: number;
   lastSyncAt: number | null;
   firstDate: string | null;
@@ -64,6 +77,7 @@ export interface UserStats {
   daily: CloudDay[];
   models: ModelStat[];
   sources: SourceStat[];
+  projects: ProjectStat[];
 }
 
 export interface ChartSeries {
@@ -151,21 +165,10 @@ export function inferSource(model: string): SourceId {
   return 'other';
 }
 
-export function computeUserStats(user: UserRecord, days: StoredDay[], options: StatsOptions = {}): UserStats {
-  const timezone = resolveTimezone(options.timezone);
-  const now = options.now ?? Date.now();
-  const todayKey = dateKey(now, timezone);
-  const byDate = new Map<string, CloudDay>();
-  for (const day of days) byDate.set(day.date, day);
-
-  const totals = sumDays(days);
-  const todayPoint = byDate.get(todayKey) ?? emptyDay(todayKey);
-
-  const streakMap = new Map<string, { totalTokens: number }>();
-  for (const day of days) streakMap.set(day.date, { totalTokens: day.totalTokens });
-  const streak = computeStreak(streakMap, todayKey);
-
-  // Models: sum the per-model token maps of every stored day.
+function buildModelsAndSources(
+  days: readonly CloudDay[],
+  totalTokens: number,
+): { models: ModelStat[]; sources: SourceStat[] } {
   const modelTokens = new Map<string, number>();
   for (const day of days) {
     if (!day.models) continue;
@@ -179,11 +182,10 @@ export function computeUserStats(user: UserRecord, days: StoredDay[], options: S
     .map(([model, tokens], index) => ({
       model,
       totalTokens: tokens,
-      share: totals.totalTokens > 0 ? tokens / totals.totalTokens : 0,
+      share: totalTokens > 0 ? tokens / totalTokens : 0,
       color: modelColor(index),
     }));
 
-  // Sources: inferred from model families.
   const sourceTokens = new Map<SourceId, number>();
   for (const model of models) {
     const source = inferSource(model.model);
@@ -207,6 +209,82 @@ export function computeUserStats(user: UserRecord, days: StoredDay[], options: S
         share: sourceTotal > 0 ? tokens / sourceTotal : 0,
       };
     });
+
+  return { models, sources };
+}
+
+function buildProjects(days: readonly CloudDay[], totalTokens: number): ProjectStat[] {
+  const map = new Map<
+    string,
+    {
+      totalTokens: number;
+      costUsd: number;
+      messages: number;
+      activeDays: number;
+      models: Map<string, number>;
+    }
+  >();
+  for (const day of days) {
+    if (!day.projects) continue;
+    for (const [name, pDay] of Object.entries(day.projects)) {
+      if (!pDay || (pDay.totalTokens <= 0 && pDay.messages <= 0)) continue;
+      let acc = map.get(name);
+      if (!acc) {
+        acc = { totalTokens: 0, costUsd: 0, messages: 0, activeDays: 0, models: new Map() };
+        map.set(name, acc);
+      }
+      acc.totalTokens += pDay.totalTokens;
+      acc.costUsd = Math.round((acc.costUsd + pDay.costUsd) * 1e6) / 1e6;
+      acc.messages += pDay.messages;
+      acc.activeDays += 1;
+      if (pDay.models) {
+        for (const [model, count] of Object.entries(pDay.models)) {
+          if (count > 0) acc.models.set(model, (acc.models.get(model) ?? 0) + count);
+        }
+      }
+    }
+  }
+  return [...map.entries()]
+    .filter(([, acc]) => acc.totalTokens > 0 || acc.messages > 0)
+    .sort((a, b) => b[1].totalTokens - a[1].totalTokens || b[1].messages - a[1].messages)
+    .map(([project, acc], index) => {
+      let topModel: string | null = null;
+      let topCount = -1;
+      for (const [model, count] of acc.models) {
+        if (count > topCount) {
+          topCount = count;
+          topModel = model;
+        }
+      }
+      return {
+        project,
+        totalTokens: acc.totalTokens,
+        costUsd: acc.costUsd,
+        messages: acc.messages,
+        activeDays: acc.activeDays,
+        share: totalTokens > 0 ? acc.totalTokens / totalTokens : 0,
+        color: modelColor(index),
+        topModel,
+      };
+    });
+}
+
+export function computeUserStats(user: UserRecord, days: StoredDay[], options: StatsOptions = {}): UserStats {
+  const timezone = resolveTimezone(options.timezone);
+  const now = options.now ?? Date.now();
+  const todayKey = dateKey(now, timezone);
+  const byDate = new Map<string, CloudDay>();
+  for (const day of days) byDate.set(day.date, day);
+
+  const totals = sumDays(days);
+  const todayPoint = byDate.get(todayKey) ?? emptyDay(todayKey);
+
+  const streakMap = new Map<string, { totalTokens: number }>();
+  for (const day of days) streakMap.set(day.date, { totalTokens: day.totalTokens });
+  const streak = computeStreak(streakMap, todayKey);
+
+  const { models, sources } = buildModelsAndSources(days, totals.totalTokens);
+  const projects = buildProjects(days, totals.totalTokens);
 
   const activeDays = days.filter((day) => day.totalTokens > 0 || day.messages > 0).length;
 
@@ -235,6 +313,114 @@ export function computeUserStats(user: UserRecord, days: StoredDay[], options: S
     }),
     models,
     sources,
+    projects,
+  };
+}
+
+/**
+ * Resolves `?project=<query>` against known synced projects.
+ * Prefers exact (then case-insensitive) match, falling back to a unique repo
+ * suffix match (preferring `<username>/<repo>` when multiple owners share `<repo>`).
+ */
+export function resolveProjectMatch(stats: UserStats, rawProject: string): string | null {
+  const needle = rawProject.trim();
+  if (!needle) return null;
+  for (const p of stats.projects) {
+    if (p.project === needle) return p.project;
+  }
+  const lower = needle.toLowerCase();
+  for (const p of stats.projects) {
+    if (p.project.toLowerCase() === lower) return p.project;
+  }
+  const suffix = `/${lower}`;
+  const suffixMatches = stats.projects.filter((p) => p.project.toLowerCase().endsWith(suffix));
+  if (suffixMatches.length === 0) return null;
+  const preferred = `${stats.username.toLowerCase()}${suffix}`;
+  const owned = suffixMatches.find((p) => p.project.toLowerCase() === preferred);
+  if (owned) return owned.project;
+  return suffixMatches.length === 1 ? (suffixMatches[0]?.project ?? null) : null;
+}
+
+/** Builds a project-scoped `UserStats` slice for badges, charts, cards, and JSON API. */
+export function projectStats(
+  stats: UserStats,
+  rawProject: string,
+  options: StatsOptions = {},
+): UserStats | null {
+  const canonical = resolveProjectMatch(stats, rawProject);
+  if (!canonical) return null;
+
+  const timezone = resolveTimezone(options.timezone ?? stats.timezone);
+  const now = options.now ?? Date.now();
+  const todayKey = dateKey(now, timezone);
+
+  const projectDays: CloudDay[] = [];
+  for (const day of stats.daily) {
+    const pDay: CloudProjectDay | undefined = day.projects?.[canonical];
+    if (!pDay || (pDay.totalTokens <= 0 && pDay.messages <= 0)) continue;
+    projectDays.push({
+      date: day.date,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+      totalTokens: pDay.totalTokens,
+      unpricedTokens: 0,
+      costUsd: pDay.costUsd,
+      messages: pDay.messages,
+      ...(pDay.models ? { models: pDay.models } : {}),
+    });
+  }
+  if (projectDays.length === 0) return null;
+
+  const byDate = new Map<string, CloudDay>();
+  for (const day of projectDays) byDate.set(day.date, day);
+  const totals = sumDays(projectDays);
+  const todayPoint = byDate.get(todayKey) ?? emptyDay(todayKey);
+
+  const streakMap = new Map<string, { totalTokens: number }>();
+  for (const day of projectDays) streakMap.set(day.date, { totalTokens: day.totalTokens });
+  const streak = computeStreak(streakMap, todayKey);
+
+  const { models, sources } = buildModelsAndSources(projectDays, totals.totalTokens);
+  const matchedStat = stats.projects.find((p) => p.project === canonical);
+  const scopedProject: ProjectStat = matchedStat
+    ? { ...matchedStat, share: 1 }
+    : {
+        project: canonical,
+        totalTokens: totals.totalTokens,
+        costUsd: totals.costUsd,
+        messages: totals.messages,
+        activeDays: projectDays.length,
+        share: 1,
+        color: modelColor(0),
+        topModel: models[0]?.model ?? null,
+      };
+
+  return {
+    username: stats.username,
+    displayName: stats.displayName,
+    timezone,
+    project: canonical,
+    createdAt: stats.createdAt,
+    lastSyncAt: stats.lastSyncAt,
+    firstDate: projectDays[0]?.date ?? null,
+    lastDate: projectDays[projectDays.length - 1]?.date ?? null,
+    totalDays: projectDays.length,
+    activeDays: projectDays.length,
+    today: {
+      date: todayKey,
+      totalTokens: todayPoint.totalTokens,
+      costUsd: todayPoint.costUsd,
+      messages: todayPoint.messages,
+    },
+    totals,
+    streak,
+    daily: projectDays,
+    models,
+    sources,
+    projects: [scopedProject],
   };
 }
 
@@ -298,6 +484,7 @@ export function publicStatsJson(stats: UserStats, options: StatsOptions = {}): R
   return {
     username: stats.username,
     displayName: stats.displayName,
+    ...(stats.project ? { project: stats.project } : {}),
     createdAt: stats.createdAt,
     lastSyncAt: stats.lastSyncAt,
     firstDate: stats.firstDate,
@@ -316,6 +503,7 @@ export function publicStatsJson(stats: UserStats, options: StatsOptions = {}): R
       color: row.color,
     })),
     sources: stats.sources,
+    projects: stats.projects,
   };
 }
 

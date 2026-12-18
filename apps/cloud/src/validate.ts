@@ -8,15 +8,17 @@
  * or inconsistent total.
  */
 
-import type { CloudDay } from '@token-island/core';
+import type { CloudDay, CloudProjectDay } from '@token-island/core';
 
 export const MAX_DAYS_PER_INGEST = 400;
-export const MAX_BODY_BYTES = 400 * 1024;
+export const MAX_BODY_BYTES = 1024 * 1024;
 export const MAX_REGISTER_BODY_BYTES = 64 * 1024;
 
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
 const MAX_MODEL_ENTRIES = 100;
 const MAX_MODEL_ID_LENGTH = 160;
+const MAX_PROJECT_ENTRIES = 250;
+const MAX_PROJECT_ID_LENGTH = 120;
 
 const NUMBER_KEYS = [
   'inputTokens',
@@ -113,6 +115,40 @@ function parseModels(value: unknown, index: number): Record<string, number> | un
   return Object.keys(models).length > 0 ? models : undefined;
 }
 
+function parseProjects(value: unknown, index: number): Record<string, CloudProjectDay> | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!isRecord(value)) {
+    throw new CloudValidationError('invalid_days', `days[${index}].projects must be an object`);
+  }
+  const entries = Object.entries(value);
+  if (entries.length > MAX_PROJECT_ENTRIES) {
+    throw new CloudValidationError(
+      'invalid_days',
+      `days[${index}].projects must contain at most ${MAX_PROJECT_ENTRIES} entries`,
+    );
+  }
+  const projects: Record<string, CloudProjectDay> = {};
+  for (const [project, rawProject] of entries) {
+    const cleanProject = project.trim().slice(0, MAX_PROJECT_ID_LENGTH);
+    if (cleanProject === '') continue;
+    if (!isRecord(rawProject)) {
+      throw new CloudValidationError(
+        'invalid_days',
+        `days[${index}].projects.${project} must be an object`,
+      );
+    }
+    const totalTokens = asCount(rawProject.totalTokens, `projects.${cleanProject}.totalTokens`, index);
+    const messages = asCount(rawProject.messages, `projects.${cleanProject}.messages`, index);
+    if (totalTokens <= 0 && messages <= 0) continue;
+    const costUsd = asCost(rawProject.costUsd, `projects.${cleanProject}.costUsd`, index);
+    const models = parseModels(rawProject.models, index);
+    const entry: CloudProjectDay = { totalTokens, costUsd, messages };
+    if (models) entry.models = models;
+    projects[cleanProject] = entry;
+  }
+  return Object.keys(projects).length > 0 ? projects : undefined;
+}
+
 /** Parses one raw CloudDay object (unknown JSON). */
 export function parseCloudDay(raw: unknown, index: number): CloudDay {
   if (!isRecord(raw)) {
@@ -140,6 +176,7 @@ export function parseCloudDay(raw: unknown, index: number): CloudDay {
   const messages = asCount(raw.messages, 'messages', index);
   const costUsd = asCost(raw.costUsd, 'costUsd', index);
   const models = parseModels(raw.models, index);
+  const projects = parseProjects(raw.projects, index);
 
   const day: CloudDay = {
     date: dateRaw,
@@ -150,6 +187,7 @@ export function parseCloudDay(raw: unknown, index: number): CloudDay {
     messages,
   };
   if (models) day.models = models;
+  if (projects) day.projects = projects;
   return day;
 }
 
