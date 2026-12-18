@@ -711,11 +711,13 @@ var EventAggregator = class {
   /** Daily rollups for the cloud sync, ascending by date. */
   cloudDays(options = {}) {
     const includeModels = options.includeModels ?? true;
+    const includeProjects = options.includeProjects ?? true;
     const dates = this.activeDates();
     const selected = options.maxDays ? dates.slice(-Math.max(1, options.maxDays)) : dates;
     return selected.map((date) => {
       const point = this.daily.get(date);
       const models = this.modelsByDate.get(date);
+      const cubes = includeProjects ? this.cubesByDate.get(date) : void 0;
       const day = {
         date,
         inputTokens: point.inputTokens,
@@ -732,6 +734,41 @@ var EventAggregator = class {
         const modelMap = {};
         for (const [key, row] of models) modelMap[key] = row.totalTokens;
         day.models = modelMap;
+      }
+      if (includeProjects && cubes && cubes.size > 0) {
+        const projectAcc = /* @__PURE__ */ new Map();
+        for (const cell of cubes.values()) {
+          const projectName = cell.project.trim();
+          if (!projectName || cell.totalTokens <= 0) continue;
+          let entry = projectAcc.get(projectName);
+          if (!entry) {
+            entry = { totalTokens: 0, costUsd: 0, messages: 0, models: /* @__PURE__ */ new Map() };
+            projectAcc.set(projectName, entry);
+          }
+          entry.totalTokens += cell.totalTokens;
+          entry.costUsd = Math.round((entry.costUsd + cell.costUsd) * 1e6) / 1e6;
+          entry.messages += cell.messages;
+          if (cell.model) {
+            entry.models.set(cell.model, (entry.models.get(cell.model) ?? 0) + cell.totalTokens);
+          }
+        }
+        if (projectAcc.size > 0) {
+          const projects = {};
+          const sortedProjects = [...projectAcc.entries()].sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
+          for (const [name, entry] of sortedProjects) {
+            const pDay = {
+              totalTokens: entry.totalTokens,
+              costUsd: entry.costUsd,
+              messages: entry.messages
+            };
+            if (includeModels && entry.models.size > 0) {
+              const sortedModels = [...entry.models.entries()].sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
+              pDay.models = Object.fromEntries(sortedModels);
+            }
+            projects[name] = pDay;
+          }
+          day.projects = projects;
+        }
       }
       return day;
     });
@@ -5198,7 +5235,7 @@ function renderCollectorDashboardHtml(options) {
 
     <section class="card" id="quotasSection" style="display:none;margin-bottom:16px">
       <div class="card-label" style="margin-bottom:2px">
-        <span>Official Agent Quotas <span style="font-weight:400;color:var(--ink-faint)">(local-only)</span></span>
+        <span>Official Agent Quotas <span style="font-weight:400;color:var(--ink-faint)">(remaining \xB7 local-only)</span></span>
         <span class="mono" id="quotasUpdated" style="color:var(--ink-faint)"></span>
       </div>
       <div class="quota-grid" id="quotasGrid"></div>
@@ -5508,15 +5545,17 @@ function renderCollectorDashboardHtml(options) {
           const dotColor = SOURCE_COLOR[q.source] || 'var(--blue)';
           const planBadge = q.plan ? '<span class="pill mono">' + esc(String(q.plan).toUpperCase()) + '</span>' : '';
           const winsHtml = (q.windows || []).map((w) => {
-            const pct = Math.max(0, Math.min(100, Number(w.usedPercent || 0)));
-            const barColor = pct >= 85 ? 'var(--red)' : pct >= 60 ? 'var(--amber)' : 'var(--teal)';
+            const used = Math.max(0, Math.min(100, Number(w.usedPercent || 0)));
+            const rem = Math.max(0, Math.min(100, 100 - used));
+            const barColor = rem <= 15 ? 'var(--red)' : rem <= 40 ? 'var(--amber)' : 'var(--teal)';
+            const fillWidth = rem > 0 ? Math.max(2, Math.round(rem)) : 0;
             const resetStr = w.resetsAt ? ('resets ' + fmtCountdown(w.resetsAt, now)) : '';
             return '<div class="quota-win">' +
               '<div class="quota-win-row">' +
               '<span class="mono" style="font-weight:600">' + esc(w.label || w.id) + ' <span style="color:var(--ink-faint);font-weight:400">' + esc(resetStr) + '</span></span>' +
-              '<span class="mono" style="font-weight:700;color:' + barColor + '">' + esc(fmtQuotaPct(pct)) + '</span>' +
+              '<span class="mono" style="font-weight:700;color:' + barColor + '">' + esc(fmtQuotaPct(rem) + ' left') + '</span>' +
               '</div>' +
-              '<div class="quota-track"><div class="quota-fill" style="width:' + Math.max(2, Math.round(pct)) + '%;background:' + barColor + '"></div></div>' +
+              '<div class="quota-track"><div class="quota-fill" style="width:' + fillWidth + '%;background:' + barColor + '"></div></div>' +
               '</div>';
           }).join('');
           const creditsHtml = q.credits && (q.credits.unlimited || q.credits.balance !== null)
@@ -6018,8 +6057,8 @@ import path11 from "node:path";
 // apps/collector/src/version.ts
 import { readFileSync as readFileSync3 } from "node:fs";
 function readVersion() {
-  if ("0.5.8".length > 0) {
-    return "0.5.8";
+  if ("0.5.9".length > 0) {
+    return "0.5.9";
   }
   try {
     const url = new URL("../package.json", import.meta.url);
@@ -6027,7 +6066,7 @@ function readVersion() {
     if (typeof parsed.version === "string" && parsed.version.length > 0) return parsed.version;
   } catch {
   }
-  return "0.5.8";
+  return "0.5.9";
 }
 var VERSION = readVersion();
 
@@ -6038,8 +6077,20 @@ var STARTUP_RETRY_MS = 5e3;
 var MAX_BACKOFF_MS = 30 * 6e4;
 var REQUEST_TIMEOUT_MS = 3e4;
 var SYNCED_DAYS_KV_KEY = "cloud.syncedDays";
+function sortedModelsTuple(models) {
+  if (!models) return null;
+  const entries = Object.entries(models).filter(([, tokens]) => Number.isFinite(tokens) && tokens > 0).sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
+  return entries.length > 0 ? entries : null;
+}
 function dayFingerprint(day) {
-  const models = day.models ? Object.entries(day.models).filter(([, tokens]) => Number.isFinite(tokens) && tokens > 0).sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0) : void 0;
+  const models = sortedModelsTuple(day.models);
+  const projects = day.projects ? Object.entries(day.projects).filter(([, entry]) => entry && entry.totalTokens > 0).sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0).map(([name, entry]) => [
+    name,
+    entry.totalTokens,
+    Math.round(entry.costUsd * 1e6) / 1e6,
+    entry.messages,
+    sortedModelsTuple(entry.models)
+  ]) : void 0;
   return JSON.stringify([
     day.inputTokens,
     day.outputTokens,
@@ -6050,7 +6101,8 @@ function dayFingerprint(day) {
     day.unpricedTokens,
     Math.round(day.costUsd * 1e6) / 1e6,
     day.messages,
-    models ?? null
+    models,
+    projects && projects.length > 0 ? projects : null
   ]);
 }
 function parseSyncedDaysCache(raw) {
@@ -6480,7 +6532,7 @@ async function runOnce(config, store) {
     `scan: ${newEvents} new events in ${(elapsedMs / 1e3).toFixed(2)}s \xB7 ${total.events} events in db \xB7 ${passes.length} pass(es)`
   );
   if (quotas.length > 0) {
-    const quotaText = quotas.map((q) => `${q.label} [${q.windows.map((w) => `${w.label}:${Math.round(w.usedPercent)}%`).join(", ")}]`).join(" \xB7 ");
+    const quotaText = quotas.map((q) => `${q.label} [${q.windows.map((w) => `${w.label}:${Math.round(Math.max(0, 100 - w.usedPercent))}% left`).join(", ")}]`).join(" \xB7 ");
     console.log(`quotas: ${quotaText}`);
   }
   if (passes.some((pass) => pass.pending)) {
