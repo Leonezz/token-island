@@ -15,6 +15,7 @@ import {
   fixturePath,
   loadTestHomeConfig,
   makeContext,
+  tempDir,
 } from './helpers.js';
 import type { FileScanInput } from '../src/sources/types.js';
 
@@ -239,5 +240,78 @@ test('codex: scans .jsonl.zst compressed rollouts, archived_sessions, state_5.sq
     }
   } finally {
     cleanupDir(home.home);
+  }
+});
+
+test('codex parser extracts rate_limits into QuotaSnapshot even with null info or duplicate totals', async () => {
+  const dir = tempDir();
+  try {
+    const file = path.join(dir, 'rollout-2026-12-18T00-15-34-01a284c9-97de-7ac3-8ef2-836868d8bb8e.jsonl');
+    const lines = [
+      JSON.stringify({
+        timestamp: '2026-12-18T10:00:00.000Z',
+        type: 'session_meta',
+        payload: { id: '01a284c9-97de-7ac3-8ef2-836868d8bb8e', model_provider: 'openai' },
+      }),
+      JSON.stringify({
+        timestamp: '2026-12-18T10:01:00.000Z',
+        type: 'event_msg',
+        ordinal: 1,
+        payload: {
+          type: 'token_count',
+          info: {
+            last_token_usage: { input_tokens: 100, cached_input_tokens: 20, output_tokens: 30, total_tokens: 130 },
+            total_token_usage: { input_tokens: 100, cached_input_tokens: 20, output_tokens: 30, total_tokens: 130 },
+          },
+          rate_limits: {
+            limit_id: 'codex',
+            limit_name: null,
+            primary: { used_percent: 42, window_minutes: 300, resets_at: 1797882727 },
+            secondary: { used_percent: 96, window_minutes: 10080, resets_at: 1797999999 },
+            credits: { has_credits: true, unlimited: false, balance: '24540.3028175' },
+            plan_type: 'pro',
+          },
+        },
+      }),
+      JSON.stringify({
+        timestamp: '2026-12-18T10:02:00.000Z',
+        type: 'event_msg',
+        ordinal: 2,
+        payload: {
+          type: 'token_count',
+          info: null,
+          rate_limits: {
+            limit_id: 'codex',
+            primary: { used_percent: 97, window_minutes: 10080, resets_at: 1797882727 },
+            secondary: null,
+            credits: { has_credits: true, unlimited: false, balance: '24500.5' },
+            plan_type: 'pro',
+          },
+        },
+      }),
+    ];
+    writeFileSync(file, `${lines.join('\n')}\n`);
+
+    const scan = await scanCodexFile({
+      file: discoveredFile(file),
+      prior: null,
+      priorParserState: null,
+      ctx: makeContext('UTC'),
+      maxBytes: 1024 * 1024,
+    });
+    assert.equal(scan.events.length, 1);
+    assert.equal(scan.quotas?.length, 1);
+    const q = scan.quotas?.[0];
+    assert.equal(q?.id, 'codex:codex');
+    assert.equal(q?.source, 'codex');
+    assert.equal(q?.plan, 'pro');
+    assert.equal(q?.updatedAt, Date.parse('2026-12-18T10:02:00.000Z'));
+    assert.equal(q?.windows.length, 1);
+    assert.equal(q?.windows[0]?.label, '7d');
+    assert.equal(q?.windows[0]?.usedPercent, 97);
+    assert.equal(q?.windows[0]?.resetsAt, 1797882727 * 1000);
+    assert.equal(q?.credits?.balance, 24500.5);
+  } finally {
+    cleanupDir(dir);
   }
 });

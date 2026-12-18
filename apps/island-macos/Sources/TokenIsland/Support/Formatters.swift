@@ -196,4 +196,28 @@ enum Fmt {
         guard total > 0 else { return 0 }
         return min(1, max(0, Double(part) / Double(total)))
     }
+
+    /// Formats a 0..100 quota percentage cleanly: "96%", "42.5%".
+    static func quotaPercent(_ value: Double) -> String {
+        guard value.isFinite else { return "0%" }
+        let clamped = min(100, max(0, value))
+        if abs(clamped - clamped.rounded()) < 0.05 {
+            return "\(Int(clamped.rounded()))%"
+        }
+        return trimZero(String(format: "%.1f", clamped)) + "%"
+    }
+
+    /// Compact countdown until `ts` (epoch ms), e.g. "in 42m", "in 4h 12m", "in 3d 5h".
+    static func countdown(_ ts: Double?, now: Double) -> String {
+        guard let ts, ts > 0 else { return "" }
+        let delta = ts - now
+        if delta <= 0 { return "resetting" }
+        let mins = Int(delta / 60_000)
+        if mins < 1 { return "<1m" }
+        if mins < 60 { return "\(mins)m" }
+        let hours = mins / 60
+        if hours < 48 { return "\(hours)h \(mins % 60)m" }
+        let days = hours / 24
+        return "\(days)d \(hours % 24)h"
+    }
 }

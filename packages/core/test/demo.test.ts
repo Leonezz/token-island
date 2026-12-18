@@ -35,6 +35,9 @@ test('demo summary has the shape the widget needs', () => {
   assert.ok(summary.live.some((session) => session.active), 'expected an active session');
   assert.equal(summary.collector.cloud.username, 'demo');
   assert.equal(summary.unpricedModels.length, 0);
+  assert.ok(Array.isArray(summary.quotas) && summary.quotas.length >= 2, 'demo summary includes official quotas');
+  assert.ok(summary.quotas?.some((q) => q.source === 'codex' && q.windows.length >= 2));
+  assert.ok(summary.quotas?.some((q) => q.source === 'claude' && q.windows.length >= 2));
 });
 
 test('demo cloud days are ascending and cost positive', () => {

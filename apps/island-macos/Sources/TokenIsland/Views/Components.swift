@@ -6,6 +6,7 @@ enum BreakdownDimension: String, CaseIterable, Identifiable {
     case models
     case agents
     case projects
+    case quotas
 
     var id: String { rawValue }
 
@@ -14,6 +15,7 @@ enum BreakdownDimension: String, CaseIterable, Identifiable {
         case .models: return "Models"
         case .agents: return "Agent Apps"
         case .projects: return "Projects"
+        case .quotas: return "Quotas"
         }
     }
 
@@ -22,6 +24,7 @@ enum BreakdownDimension: String, CaseIterable, Identifiable {
         case .models: return "No model activity recorded for this day"
         case .agents: return "No agent app activity recorded for this day"
         case .projects: return "No project activity recorded for this day"
+        case .quotas: return "No official agent quotas reported yet"
         }
     }
 }
@@ -299,7 +302,7 @@ struct ExpandableBreakdownRow: View {
         switch dimension {
         case .projects:
             return Fmt.cleanProjectLabel(item.label)
-        case .models, .agents:
+        case .models, .agents, .quotas:
             return item.label.isEmpty ? "unknown" : item.label
         }
     }
@@ -319,6 +322,8 @@ struct ExpandableBreakdownRow: View {
             return item.models.isEmpty ? nil : ("Models", item.models)
         case .projects:
             return item.models.isEmpty ? nil : ("Models", item.models)
+        case .quotas:
+            return nil
         }
     }
 
@@ -330,6 +335,8 @@ struct ExpandableBreakdownRow: View {
             return item.projects.isEmpty ? nil : ("Projects", item.projects)
         case .projects:
             return item.sources.isEmpty ? nil : ("Agent Apps", item.sources)
+        case .quotas:
+            return nil
         }
     }
 
@@ -583,5 +590,158 @@ struct EmptyStateLine: View {
             .foregroundColor(DS.Palette.inkFaint)
             .frame(maxWidth: .infinity, alignment: .leading)
             .frame(height: 26)
+    }
+}
+
+// MARK: Official Agent Quota Views
+
+private func quotaAccentColor(for usedPercent: Double) -> Color {
+    if usedPercent >= 85 { return DS.Palette.red }
+    if usedPercent >= 60 { return DS.Palette.amber }
+    return DS.Palette.teal
+}
+
+struct QuotaCompactStrip: View {
+    let quotas: [QuotaSnapshot]
+    var onSelectQuotas: () -> Void = {}
+
+    var body: some View {
+        HStack(spacing: 6) {
+            ForEach(quotas.prefix(3)) { quota in
+                let sourceColor = Color.fromHexString(quota.source.brandHex) ?? DS.Palette.blue
+                Button(action: onSelectQuotas) {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(sourceColor)
+                            .frame(width: 6, height: 6)
+
+                        Text(quota.source.shortLabel)
+                            .font(DS.Typography.sans(11, weight: .semibold))
+                            .foregroundColor(DS.Palette.ink)
+
+                        ForEach(quota.windows.prefix(2)) { win in
+                            let tone = quotaAccentColor(for: win.usedPercent)
+                            HStack(spacing: 3) {
+                                Text(win.label)
+                                    .font(DS.Typography.mono(10.5, weight: .regular))
+                                    .foregroundColor(DS.Palette.inkFaint)
+                                Text(Fmt.quotaPercent(win.usedPercent))
+                                    .font(DS.Typography.mono(11, weight: .semibold))
+                                    .foregroundColor(tone)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(DS.Palette.surfaceAlt)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(DS.Palette.border, lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(Text("Official agent quotas"))
+    }
+}
+
+struct QuotaSnapshotCard: View {
+    let quota: QuotaSnapshot
+    let now: Double
+
+    private var sourceColor: Color {
+        Color.fromHexString(quota.source.brandHex) ?? DS.Palette.blue
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(sourceColor)
+                    .frame(width: 7, height: 7)
+
+                Text(quota.label.isEmpty ? quota.source.displayLabel : quota.label)
+                    .font(DS.Typography.sans(12, weight: .semibold))
+                    .foregroundColor(DS.Palette.ink)
+                    .lineLimit(1)
+
+                if let plan = quota.plan, !plan.isEmpty {
+                    Text(plan.uppercased())
+                        .font(DS.Typography.mono(10, weight: .semibold))
+                        .foregroundColor(sourceColor)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(sourceColor.opacity(0.14))
+                        )
+                }
+
+                Spacer(minLength: 4)
+
+                if let credits = quota.credits, credits.unlimited || credits.balance != nil {
+                    let creditText = credits.unlimited
+                        ? "Unlimited"
+                        : Fmt.tokensFull(Int((credits.balance ?? 0).rounded()))
+                    Text("Credits \(creditText)")
+                        .font(DS.Typography.mono(10.5, weight: .medium))
+                        .foregroundColor(DS.Palette.inkDim)
+                }
+
+                Text(Fmt.relativeCompact(quota.updatedAt, now: now))
+                    .font(DS.Typography.mono(10.5, weight: .regular))
+                    .foregroundColor(DS.Palette.inkFaint)
+            }
+
+            ForEach(quota.windows) { win in
+                let tone = quotaAccentColor(for: win.usedPercent)
+                let resetLabel = Fmt.countdown(win.resetsAt, now: now)
+                HStack(spacing: 8) {
+                    Text(win.label)
+                        .font(DS.Typography.mono(11, weight: .semibold))
+                        .foregroundColor(DS.Palette.inkDim)
+                        .frame(width: 34, alignment: .leading)
+
+                    GeometryReader { proxy in
+                        let ratio = CGFloat(min(1, max(0, win.usedPercent / 100.0)))
+                        let fillWidth = win.usedPercent > 0 ? max(4, proxy.size.width * ratio) : 0
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(DS.Palette.inset)
+                            if fillWidth > 0 {
+                                Capsule().fill(tone).frame(width: fillWidth)
+                            }
+                        }
+                    }
+                    .frame(height: 6)
+
+                    Text(Fmt.quotaPercent(win.usedPercent))
+                        .font(DS.Typography.mono(11.5, weight: .semibold))
+                        .foregroundColor(tone)
+                        .frame(width: 42, alignment: .trailing)
+
+                    Text(resetLabel.isEmpty ? "—" : resetLabel)
+                        .font(DS.Typography.mono(10.5, weight: .regular))
+                        .foregroundColor(DS.Palette.inkFaint)
+                        .frame(width: 58, alignment: .trailing)
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(DS.Palette.surfaceAlt)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(DS.Palette.border, lineWidth: 1)
+        )
     }
 }

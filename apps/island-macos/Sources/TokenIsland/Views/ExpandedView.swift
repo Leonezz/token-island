@@ -80,6 +80,7 @@ struct ExpandedView: View {
             case .models: return point.models
             case .agents: return point.sources
             case .projects: return point.projects
+            case .quotas: return []
             }
         }
         // Default Today view: prefer Today's DailyPoint breakdowns if populated,
@@ -90,12 +91,14 @@ struct ExpandedView: View {
             case .models: return todayPoint.models
             case .agents: return todayPoint.sources
             case .projects: return todayPoint.projects
+            case .quotas: return []
             }
         }
         switch dimension {
         case .models: return summary.models
         case .agents: return summary.sources
         case .projects: return summary.projects
+        case .quotas: return []
         }
     }
 
@@ -104,6 +107,7 @@ struct ExpandedView: View {
             .models: breakdowns(for: .models).count,
             .agents: breakdowns(for: .agents).count,
             .projects: breakdowns(for: .projects).count,
+            .quotas: summary.quotas.count,
         ]
     }
 
@@ -166,6 +170,13 @@ struct ExpandedView: View {
                         cacheReadTokens: activeCacheTokens,
                         outputTokens: activeOutputTokens
                     )
+
+                    if !summary.quotas.isEmpty {
+                        QuotaCompactStrip(
+                            quotas: summary.quotas,
+                            onSelectQuotas: { selectedDimension = .quotas }
+                        )
+                    }
 
                     chartCard
 
@@ -520,12 +531,22 @@ struct ExpandedView: View {
 
                 Spacer()
 
-                Text("Click row for details")
+                Text(selectedDimension == .quotas ? "Official limits" : "Click row for details")
                     .font(DS.Typography.sans(11, weight: .regular))
                     .foregroundColor(DS.Palette.inkFaint)
             }
 
-            if animated {
+            if selectedDimension == .quotas {
+                if animated {
+                    ScrollView(.vertical, showsIndicators: false) {
+                        quotaCardsList(quotas: summary.quotas)
+                    }
+                    .frame(maxHeight: .infinity)
+                } else {
+                    quotaCardsList(quotas: Array(summary.quotas.prefix(2)))
+                        .frame(maxHeight: .infinity, alignment: .top)
+                }
+            } else if animated {
                 ScrollView(.vertical, showsIndicators: false) {
                     breakdownRowsList(rows: rows)
                 }
@@ -536,6 +557,19 @@ struct ExpandedView: View {
             }
         }
         .frame(maxHeight: .infinity)
+    }
+
+    @ViewBuilder
+    private func quotaCardsList(quotas: [QuotaSnapshot]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if quotas.isEmpty {
+                EmptyStateLine(text: BreakdownDimension.quotas.emptyMessage)
+            } else {
+                ForEach(quotas) { quota in
+                    QuotaSnapshotCard(quota: quota, now: now)
+                }
+            }
+        }
     }
 
     @ViewBuilder

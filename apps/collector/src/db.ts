@@ -9,7 +9,7 @@ import { mkdirSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { estimateCostUsd } from '@token-island/core';
-import type { PriceOverride, SourceId, UsageEvent } from '@token-island/core';
+import type { PriceOverride, QuotaSnapshot, SourceId, UsageEvent } from '@token-island/core';
 
 export interface StoredFileState {
   offset: number;
@@ -77,6 +77,12 @@ CREATE TABLE IF NOT EXISTS file_state (
   updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS quota_snapshots (
+  id TEXT PRIMARY KEY,
+  source TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  payload TEXT NOT NULL
+);
 `;
 
 const INSERT_EVENT = `
@@ -318,6 +324,68 @@ export class Store {
 
   deleteKv(key: string): void {
     this.db.prepare('DELETE FROM kv WHERE key = ?').run(key);
+  }
+
+  /** Upserts a quota snapshot monotonically by `updatedAt` (latest observation wins). */
+  upsertQuota(snapshot: QuotaSnapshot): boolean {
+    const existing = this.db
+      .prepare('SELECT updated_at FROM quota_snapshots WHERE id = ?')
+      .get(snapshot.id) as { updated_at?: unknown } | undefined;
+    const incomingTs = Math.max(0, Math.floor(snapshot.updatedAt));
+    if (existing && toNumber(existing.updated_at) > incomingTs) {
+      return false;
+    }
+    this.db
+      .prepare(
+        `INSERT INTO quota_snapshots (id, source, updated_at, payload) VALUES (?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           source = excluded.source,
+           updated_at = excluded.updated_at,
+           payload = excluded.payload`,
+      )
+      .run(snapshot.id, snapshot.source, incomingTs, JSON.stringify(snapshot));
+    return true;
+  }
+
+  /** Batch monotonic upsert for quota snapshots. */
+  upsertQuotas(snapshots: readonly QuotaSnapshot[]): number {
+    if (snapshots.length === 0) return 0;
+    let written = 0;
+    this.db.exec('BEGIN');
+    try {
+      for (const snapshot of snapshots) {
+        if (this.upsertQuota(snapshot)) written += 1;
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // Preserve original failure.
+      }
+      throw error;
+    }
+    return written;
+  }
+
+  /** Lists persisted quota snapshots ordered by source and id. */
+  listQuotas(): QuotaSnapshot[] {
+    const rows = this.db
+      .prepare('SELECT payload FROM quota_snapshots ORDER BY source ASC, id ASC')
+      .all() as Array<{ payload?: unknown }>;
+    const out: QuotaSnapshot[] = [];
+    for (const row of rows) {
+      if (typeof row.payload !== 'string') continue;
+      try {
+        const parsed = JSON.parse(row.payload) as QuotaSnapshot;
+        if (parsed && typeof parsed.id === 'string' && Array.isArray(parsed.windows)) {
+          out.push(parsed);
+        }
+      } catch {
+        // Ignore malformed persisted snapshot rows.
+      }
+    }
+    return out;
   }
 
   /** Streams all persisted events in time order (used to warm the aggregator on boot). */

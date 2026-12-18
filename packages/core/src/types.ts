@@ -221,6 +221,8 @@ export interface Summary {
   /** Models without a known price (max 5), so UIs can be honest about cost estimates. */
   unpricedModels: string[];
   collector: CollectorMeta;
+  /** Official local agent rate-limit / quota snapshots (local-only, never synced to cloud). */
+  quotas?: QuotaSnapshot[];
 }
 
 /** Daily aggregate as uploaded to the cloud.  No prompts, no paths, no session ids. */
@@ -273,4 +275,40 @@ export interface RawAggregates {
   unpricedModels: string[];
   /** Collector metadata; missing fields fall back to defaults. */
   collector?: Partial<CollectorMeta>;
+  quotas?: QuotaSnapshot[];
+}
+
+export interface QuotaWindow {
+  /** Stable window key inside a quota snapshot, e.g. `primary`, `secondary`, `five_hour`, `seven_day`. */
+  id: string;
+  /** Short window label for UI rendering, e.g. `5h`, `7d`, `1d`. */
+  label: string;
+  /** Consumed percentage 0..100. */
+  usedPercent: number;
+  /** Window duration in minutes when known (e.g. 300, 10080). */
+  windowMinutes?: number | null;
+  /** Epoch milliseconds when the window resets, when known. */
+  resetsAt?: number | null;
+}
+
+export interface QuotaCredits {
+  hasCredits: boolean;
+  unlimited: boolean;
+  balance: number | null;
+}
+
+export interface QuotaSnapshot {
+  /** Stable unique id, e.g. `codex:codex`, `claude:default`. */
+  id: string;
+  source: SourceId;
+  /** Human-readable label, e.g. `OpenAI Codex`, `Claude Code`. */
+  label: string;
+  /** Plan tier reported by the tool when known, e.g. `pro`, `max`. */
+  plan?: string | null;
+  windows: QuotaWindow[];
+  credits?: QuotaCredits | null;
+  /** Optional rate-limit reached indicator reported by the tool. */
+  limitReached?: string | null;
+  /** Epoch milliseconds when this snapshot was observed. */
+  updatedAt: number;
 }
