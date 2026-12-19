@@ -1623,18 +1623,70 @@ function installedVersion(relativePath) {
   }
 }
 
+function findFirstT3AntigravityRoot(baseDir) {
+  let entries;
+  try {
+    entries = readdirSync(baseDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  const surfaces = ['antigravity-acp', 'antigravity', 'antigravity-cli', 'antigravity-ide', 'antigravity-backup'];
+  for (const entry of entries) {
+    if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+    const instanceDir = join(baseDir, entry.name);
+    try {
+      if (!statSync(instanceDir).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    if (existsSync(join(instanceDir, 'conversations')) || existsSync(join(instanceDir, 'brain'))) {
+      return instanceDir;
+    }
+    for (const surface of surfaces) {
+      const candidate = join(instanceDir, surface);
+      if (existsSync(join(candidate, 'conversations')) || existsSync(join(candidate, 'brain'))) {
+        return candidate;
+      }
+    }
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+    const instanceDir = join(baseDir, entry.name);
+    for (const surface of surfaces) {
+      const candidate = join(instanceDir, surface);
+      try {
+        if (statSync(candidate).isDirectory()) return candidate;
+      } catch {
+        // Ignore disappeared or unreadable entries.
+      }
+    }
+  }
+  return null;
+}
+
 function sourceRoots(config) {
   const overrides =
     config.paths && typeof config.paths === 'object' && !Array.isArray(config.paths) ? config.paths : {};
   return Object.entries(DEFAULT_SOURCE_PATHS).map(([source, fallback]) => {
     let resolved = expandHome(typeof overrides[source] === 'string' ? overrides[source] : fallback);
     if (source === 'antigravity' && typeof overrides[source] !== 'string' && !existsSync(resolved)) {
-      for (const alt of ['~/.gemini/antigravity-cli', '~/.gemini/antigravity-ide', '~/.config/antigravity']) {
+      for (const alt of [
+        '~/.gemini/antigravity-cli',
+        '~/.gemini/antigravity-ide',
+        '~/.gemini/antigravity-backup',
+        '~/.gemini/antigravity-acp',
+        '~/.config/antigravity',
+      ]) {
         const candidate = expandHome(alt);
         if (existsSync(candidate)) {
           resolved = candidate;
           break;
         }
+      }
+      if (!existsSync(resolved)) {
+        const t3Root = findFirstT3AntigravityRoot(expandHome('~/.t3/userdata/providers/antigravity'));
+        if (t3Root) resolved = t3Root;
       }
     }
     return {

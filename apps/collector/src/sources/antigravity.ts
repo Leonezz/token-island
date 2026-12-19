@@ -2,7 +2,9 @@
  * Google Antigravity parser — Desktop App, IDE & CLI (`agy`).
  *
  * Antigravity persists local session telemetry across surface directories under
- * `~/.gemini/` (`antigravity`, `antigravity-cli`, `antigravity-ide`, etc.):
+ * `~/.gemini/` (`antigravity`, `antigravity-cli`, `antigravity-ide`, etc.) as
+ * well as isolated provider roots under
+ * `~/.t3/userdata/providers/antigravity/<instance>/<surface>`:
  *
  * 1. `conversations/<sessionId>.db` (SQLite, WAL mode — authoritative):
  *    Protobuf blobs in `gen_metadata` (and optional `steps`) carry exact
@@ -17,7 +19,7 @@
  *    conversation SQLite database produced events for `<sessionId>`.
  */
 
-import { existsSync, promises as fs, realpathSync, statSync } from 'node:fs';
+import { existsSync, promises as fs, readdirSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { UsageEvent } from '@token-island/core';
@@ -1287,26 +1289,61 @@ function canonicalKey(target: string): string {
   }
 }
 
+function hasAntigravityDataDirs(dir: string): boolean {
+  return existsSync(path.join(dir, 'conversations')) || existsSync(path.join(dir, 'brain'));
+}
+
+function discoverIsolatedAntigravityRoots(baseDir: string): string[] {
+  let entries;
+  try {
+    entries = readdirSync(baseDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+  const roots: string[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+    const instanceDir = path.join(baseDir, entry.name);
+    try {
+      if (!statSync(instanceDir).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    if (hasAntigravityDataDirs(instanceDir)) {
+      roots.push(instanceDir);
+      continue;
+    }
+    for (const surface of DEFAULT_GEMINI_SURFACES) {
+      roots.push(path.join(instanceDir, surface));
+    }
+  }
+  return roots;
+}
+
 /**
  * Resolves existing Antigravity data directories.
  *
  * When `explicitOverride` is false, `configuredRoot` defaults to
  * `<home>/.gemini/antigravity`; sibling surfaces (`antigravity-cli`,
- * `antigravity-ide`, `antigravity-backup`, `antigravity-acp`, plus
- * `<home>/.config/antigravity`) are automatically included when present.
+ * `antigravity-ide`, `antigravity-backup`, `antigravity-acp`),
+ * `<home>/.config/antigravity`, and T3 Code isolated provider directories
+ * (`<home>/.t3/userdata/providers/antigravity/<instance>/<surface>`) are automatically
+ * included when present.
  */
 export function resolveAntigravityRoots(configuredRoot: string, explicitOverride: boolean): string[] {
   const candidates: string[] = [];
   if (explicitOverride) {
     candidates.push(configuredRoot);
-    // Also support pointing `paths.antigravity` directly at `~/.gemini`.
-    if (
-      existsSync(configuredRoot) &&
-      !existsSync(path.join(configuredRoot, 'conversations')) &&
-      !existsSync(path.join(configuredRoot, 'brain'))
-    ) {
+    // Also support pointing `paths.antigravity` directly at `~/.gemini` or
+    // `~/.t3/userdata/providers/antigravity`.
+    if (existsSync(configuredRoot) && !hasAntigravityDataDirs(configuredRoot)) {
       for (const surface of DEFAULT_GEMINI_SURFACES) {
         candidates.push(path.join(configuredRoot, surface));
+      }
+      if (path.basename(configuredRoot) === 'antigravity') {
+        candidates.push(...discoverIsolatedAntigravityRoots(configuredRoot));
       }
     }
   } else {
@@ -1316,6 +1353,9 @@ export function resolveAntigravityRoots(configuredRoot: string, explicitOverride
       candidates.push(path.join(geminiDir, surface));
     }
     candidates.push(path.join(homeDir, '.config', 'antigravity'));
+    candidates.push(
+      ...discoverIsolatedAntigravityRoots(path.join(homeDir, '.t3', 'userdata', 'providers', 'antigravity')),
+    );
   }
 
   const existing: string[] = [];

@@ -10,6 +10,7 @@ import { Scanner } from '../src/scanner.js';
 import {
   modelFromEnumId,
   normalizeAntigravityModel,
+  resolveAntigravityRoots,
   scanAntigravityDbFile,
 } from '../src/sources/antigravity.js';
 import { cleanupDir, createTestHome, loadTestHomeConfig, makeContext, tempDir } from './helpers.js';
@@ -481,5 +482,86 @@ test('antigravity: preserves every LLM request inside a multi-step execution sha
     assert.equal(total, (17_363 + 506) + (2_617 + 341 + 17_364) + (30_912 + 356 + 19_982));
   } finally {
     cleanupDir(dir);
+  }
+});
+
+test('antigravity: default config discovers T3 Code isolated antigravity-acp roots and dedupes shared ids', async () => {
+  const homeDir = tempDir('ti-agy-t3-');
+  try {
+    const geminiConv = path.join(homeDir, '.gemini', 'antigravity', 'conversations');
+    const t3RootA = path.join(homeDir, '.t3', 'userdata', 'providers', 'antigravity', 'hash-a', 'antigravity-acp');
+    const t3ConvA = path.join(t3RootA, 'conversations');
+    const t3RootB = path.join(homeDir, '.t3', 'userdata', 'providers', 'antigravity', 'hash-b', 'antigravity-acp');
+    const t3BrainBLogs = path.join(t3RootB, 'brain', 't3-brain-sess', '.system_generated', 'logs');
+    mkdirSync(geminiConv, { recursive: true });
+    mkdirSync(t3ConvA, { recursive: true });
+    mkdirSync(t3BrainBLogs, { recursive: true });
+
+    const ts = Date.now() - 15_000;
+    const writeDb = (targetPath: string, responseId: string, model: string): void => {
+      const db = new DatabaseSync(targetPath);
+      db.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);');
+      db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(
+        0,
+        pbGenMetadata({
+          responseModel: model,
+          tsMs: ts,
+          usage: { inputTokens: 1_200, totalOutputTokens: 300, responseId },
+        }),
+      );
+      db.close();
+    };
+
+    writeDb(path.join(geminiConv, 'gemini-sess.db'), 'shared_t3_resp', 'gemini-3.8-flash');
+    writeDb(path.join(t3ConvA, 't3-dup-sess.db'), 'shared_t3_resp', 'gemini-3.8-flash');
+    writeDb(path.join(t3ConvA, 't3-only-sess.db'), 't3_unique_resp', 'gemini-3.8-flash');
+    writeFileSync(
+      path.join(t3BrainBLogs, 'transcript.jsonl'),
+      `${JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: new Date(ts + 1_000).toISOString(),
+        model: 'gemini-3.8-flash',
+        input_tokens: 400,
+        cache_read_tokens: 1_000,
+        output_tokens: 100,
+      })}\n`,
+    );
+
+    const config = loadConfig({ env: {}, homeDir });
+    const store = new Store(':memory:');
+    try {
+      const aggregator = new EventAggregator({ timezone: 'UTC' });
+      const scanner = new Scanner(store, aggregator, config);
+      scanner.init();
+
+      const pass = await scanner.scanAll('antigravity');
+      assert.equal(pass.newEvents, 3, 'gemini + unique T3 sqlite + unique T3 transcript; shared responseId deduped');
+      assert.ok(scanner.watchRoots().includes(t3RootA));
+      assert.ok(scanner.watchRoots().includes(t3RootB));
+    } finally {
+      store.close();
+    }
+  } finally {
+    cleanupDir(homeDir);
+  }
+});
+
+test('antigravity: explicit override stays isolated from sibling T3 roots unless pointed at T3 provider root', () => {
+  const homeDir = tempDir('ti-agy-t3-override-');
+  try {
+    const customRoot = path.join(homeDir, 'custom-agy');
+    const t3Base = path.join(homeDir, '.t3', 'userdata', 'providers', 'antigravity');
+    const t3Acp = path.join(t3Base, 'hash-1', 'antigravity-acp');
+    mkdirSync(path.join(customRoot, 'conversations'), { recursive: true });
+    mkdirSync(path.join(t3Acp, 'conversations'), { recursive: true });
+
+    const isolatedRoots = resolveAntigravityRoots(customRoot, true);
+    assert.deepEqual(isolatedRoots, [customRoot]);
+
+    const t3Roots = resolveAntigravityRoots(t3Base, true);
+    assert.ok(t3Roots.includes(t3Acp), 'pointing explicitly at .../providers/antigravity discovers nested surface');
+  } finally {
+    cleanupDir(homeDir);
   }
 });
