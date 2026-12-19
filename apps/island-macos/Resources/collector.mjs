@@ -2183,7 +2183,7 @@ async function scanQuotaDropDir(quotasDir, store) {
 import path9 from "node:path";
 
 // apps/collector/src/sources/antigravity.ts
-import { existsSync, promises as fs3, realpathSync, statSync } from "node:fs";
+import { existsSync, promises as fs3, readdirSync, realpathSync, statSync } from "node:fs";
 import path5 from "node:path";
 import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
 
@@ -3197,13 +3197,46 @@ function canonicalKey(target) {
     return path5.resolve(target);
   }
 }
+function hasAntigravityDataDirs(dir) {
+  return existsSync(path5.join(dir, "conversations")) || existsSync(path5.join(dir, "brain"));
+}
+function discoverIsolatedAntigravityRoots(baseDir) {
+  let entries;
+  try {
+    entries = readdirSync(baseDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  const roots = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+    const instanceDir = path5.join(baseDir, entry.name);
+    try {
+      if (!statSync(instanceDir).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    if (hasAntigravityDataDirs(instanceDir)) {
+      roots.push(instanceDir);
+      continue;
+    }
+    for (const surface of DEFAULT_GEMINI_SURFACES) {
+      roots.push(path5.join(instanceDir, surface));
+    }
+  }
+  return roots;
+}
 function resolveAntigravityRoots(configuredRoot, explicitOverride) {
   const candidates = [];
   if (explicitOverride) {
     candidates.push(configuredRoot);
-    if (existsSync(configuredRoot) && !existsSync(path5.join(configuredRoot, "conversations")) && !existsSync(path5.join(configuredRoot, "brain"))) {
+    if (existsSync(configuredRoot) && !hasAntigravityDataDirs(configuredRoot)) {
       for (const surface of DEFAULT_GEMINI_SURFACES) {
         candidates.push(path5.join(configuredRoot, surface));
+      }
+      if (path5.basename(configuredRoot) === "antigravity") {
+        candidates.push(...discoverIsolatedAntigravityRoots(configuredRoot));
       }
     }
   } else {
@@ -3213,6 +3246,9 @@ function resolveAntigravityRoots(configuredRoot, explicitOverride) {
       candidates.push(path5.join(geminiDir, surface));
     }
     candidates.push(path5.join(homeDir, ".config", "antigravity"));
+    candidates.push(
+      ...discoverIsolatedAntigravityRoots(path5.join(homeDir, ".t3", "userdata", "providers", "antigravity"))
+    );
   }
   const existing = [];
   const seen = /* @__PURE__ */ new Set();
@@ -6057,8 +6093,8 @@ import path11 from "node:path";
 // apps/collector/src/version.ts
 import { readFileSync as readFileSync3 } from "node:fs";
 function readVersion() {
-  if ("0.5.9".length > 0) {
-    return "0.5.9";
+  if ("0.5.10".length > 0) {
+    return "0.5.10";
   }
   try {
     const url = new URL("../package.json", import.meta.url);
@@ -6066,7 +6102,7 @@ function readVersion() {
     if (typeof parsed.version === "string" && parsed.version.length > 0) return parsed.version;
   } catch {
   }
-  return "0.5.9";
+  return "0.5.10";
 }
 var VERSION = readVersion();
 
