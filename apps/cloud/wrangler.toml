@@ -13,8 +13,8 @@ main = "src/worker.ts"
 # 2026-08-11; newer dates make `wrangler dev` fail to boot.
 compatibility_date = "2026-08-01"
 
-# Only the pixel fonts + their OFL licenses are static: every SVG/HTML response
-# is rendered by the Worker (and cached at the edge via Cache-Control).
+# Product artwork, styles, scripts and fonts are static. The Worker renders
+# all HTML and per-user SVGs, including visibility checks and cache headers.
 [assets]
 directory = "./public"
 binding = "ASSETS"

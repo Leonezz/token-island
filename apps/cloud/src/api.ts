@@ -17,7 +17,8 @@
  *   GET  /api/v1/u/:user                    public stats JSON (respects visibility)
  *   GET  /u/:user[/badge.svg|chart.svg|card.svg]
  *   GET  /fonts/*                           bundled fonts (ASSETS / static dir)
- *   GET  /robots.txt                        disallow indexing
+ *   GET  /robots.txt                        disallow everything except the official site
+ *   GET  /zh/, /sitemap.xml, /landing/*     product site and local assets
  */
 
 import {
@@ -43,6 +44,7 @@ import { renderChart, renderUnknownChart } from './render/chart.js';
 import { renderBadge, renderUnknownBadge, type BadgeOptions } from './render/badge.js';
 import { renderCard, renderUnknownCard } from './render/card.js';
 import { pageTheme, renderDashboardPage, renderLandingPage, renderNotFoundPage } from './render/pages.js';
+import { OFFICIAL_ORIGIN, productPage, productRobots, productSitemap } from './render/product.js';
 import { parseSvgTheme, parseIntParam } from './render/tokens.js';
 import {
   chartSeries,
@@ -115,6 +117,8 @@ class HttpError extends Error {
 const SECURITY_HEADERS: Record<string, string> = {
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
+  // Includes profiles, embeddable SVGs, API responses, errors and self-hosted instances.
+  'X-Robots-Tag': 'noindex, nofollow',
 };
 
 const CORS_HEADERS: Record<string, string> = {
@@ -180,6 +184,8 @@ function textResponse(text: string, contentType: string): Response {
   const headers = withSecurity(
     new Headers({ 'Content-Type': contentType, 'Cache-Control': 'public, max-age=3600' }),
   );
+  // robots.txt and the sitemap are crawl instructions, not search results.
+  headers.set('X-Robots-Tag', 'noindex');
   return new Response(text, { status: 200, headers });
 }
 
@@ -917,20 +923,22 @@ async function handlePublicStats(
 // Handlers: GET routes
 // ---------------------------------------------------------------------------
 
-async function handleFonts(request: Request, env: AppEnv): Promise<Response> {
-  if (!env.assets) throw new HttpError(404, 'not_found', 'fonts are not served on this deployment');
+async function handleStatic(request: Request, env: AppEnv): Promise<Response> {
+  if (!env.assets) throw new HttpError(404, 'not_found', 'static assets are not served on this deployment');
   let response: Response;
   try {
     response = await env.assets.fetch(request);
   } catch {
-    throw new HttpError(404, 'not_found', 'font not found');
+    throw new HttpError(404, 'not_found', 'asset not found');
   }
   if (!response.ok) {
     if (response.status === 404) return notFoundAsset();
     return errorResponse(response.status, 'asset_error', 'could not load asset');
   }
   const headers = new Headers(response.headers);
-  headers.set('Cache-Control', FONT_CACHE);
+  // The product JS and CSS have stable filenames. Match Workers asset revalidation.
+  headers.set('Cache-Control', new URL(request.url).pathname.startsWith('/fonts/')
+    ? FONT_CACHE : 'public, max-age=0, must-revalidate');
   withSecurity(headers);
   return new Response(response.body, { status: 200, headers });
 }
@@ -1052,6 +1060,37 @@ async function handleGet(request: Request, env: AppEnv, url: URL, path: string):
   const params = url.searchParams;
   const base = requestBaseUrl(request, env.config.publicUrl);
 
+  // Preview hosts can render the product site but must never opt in to indexing.
+  // An ordinary self-host keeps the existing setup page and disallows all crawling.
+  if (env.config.publicUrl === OFFICIAL_ORIGIN) {
+    const official = url.origin === OFFICIAL_ORIGIN;
+    if (path === '/' || path === '/zh') {
+      const canonical = path === '/zh' ? '/zh/' : '/';
+      if (url.pathname !== canonical) {
+        return new Response(null, {
+          status: 308,
+          headers: withSecurity(new Headers({ Location: canonical + url.search })),
+        });
+      }
+      const indexable = official && !url.search;
+      const response = htmlResponse(productPage(path === '/zh', indexable));
+      response.headers.set('Content-Language', path === '/zh' ? 'zh-Hans' : 'en');
+      response.headers.set('Content-Security-Policy',
+        "default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; " +
+        "font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+      if (indexable) response.headers.delete('X-Robots-Tag');
+      return response;
+    }
+    if (official && path === '/robots.txt') return textResponse(productRobots, 'text/plain; charset=utf-8');
+    if (official && path === '/sitemap.xml') return textResponse(productSitemap, 'application/xml; charset=utf-8');
+    if (path === '/favicon.ico') {
+      return new Response(null, {
+        status: 302,
+        headers: withSecurity(new Headers({ Location: '/landing/icon.png' })),
+      });
+    }
+  }
+
   if (path === '/') {
     const theme = pageTheme(params.get('theme'));
     const demoLoaded = await loadUserAndStats(env, 'demo');
@@ -1164,13 +1203,13 @@ export async function handleRequest(request: Request, env: AppEnv): Promise<Resp
 
   let response: Response;
   try {
-    if (path.startsWith('/fonts/')) {
+    if (path.startsWith('/fonts/') || path.startsWith('/landing/')) {
       if (method !== 'GET' && method !== 'HEAD') {
         throw new HttpError(405, 'method_not_allowed', `method ${method} is not allowed`, {
           Allow: 'GET, HEAD, POST, OPTIONS',
         });
       }
-      response = await handleFonts(request, env);
+      response = await handleStatic(request, env);
     } else if (method === 'GET' || method === 'HEAD') {
       response = await handleGet(request, env, url, path);
     } else if (method === 'POST') {

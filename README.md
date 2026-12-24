@@ -2,6 +2,8 @@
 
 本地优先的 AI Coding Agent Token 用量追踪工具：macOS 灵动岛实时显示今日消耗，可选云端服务生成个人数据看板与 GitHub README 徽章、名片和图表。
 
+[中文官网与交互演示](https://tokens.zhuwenq.cc/zh/) · [English](https://tokens.zhuwenq.cc/) · [下载 macOS 版](https://github.com/Leonezz/token-island/releases/latest)
+
 [![ci](https://github.com/Leonezz/token-island/actions/workflows/ci.yml/badge.svg)](https://github.com/Leonezz/token-island/actions/workflows/ci.yml)
 ![Node >= 22.5](https://img.shields.io/badge/node-%E2%89%A522.5-3c873a?logo=node.js&logoColor=white)
 ![Platform: macOS 13+](https://img.shields.io/badge/platform-macOS%2013%2B-lightgrey?logo=apple)
@@ -44,7 +46,7 @@
 
 ## 安装与本机使用
 
-**环境要求**：`macOS 13+` 及 Node.js `>= 22.5`（如 `brew install node`）。
+**运行环境**：`macOS 13+`，推荐 Node.js `22.15+`（如 `brew install node`）。使用 DeepSeek Harness 时，请安装 `zstd` 以完整读取多帧日志。
 
 ### 方式 A：下载安装包（推荐）
 
@@ -100,7 +102,7 @@ apps/island-macos/build/TokenIsland.app/Contents/MacOS/TokenIsland --demo
 
 ### 2. 登录绑定设备并同步（支持多台 Mac 累加不覆盖）
 
-- **macOS 客户端（推荐）**：打开 `Preferences`（`⌘,`），填入 Cloud Server URL，点击 **Sign in with GitHub** 授权即可（每台设备签发独立凭证存入 macOS 钥匙串，支持切换 `Public / Unlisted / Private` 可见性）。
+- **macOS 客户端（可选）**：打开 `Preferences`（`⌘,`），填入 Cloud Server URL，点击 **Sign in with GitHub**。登录即开启云同步，上传的每日汇总包含模型和项目名称。每台设备的独立凭证保存在 macOS 钥匙串。**新账号默认 Public**，可在偏好设置中改为 `Unlisted`（仅 SVG 可凭链接查看）或 `Private`（仅本人）。只在本机使用时无需登录。
 - **CLI 登录 / 自建免 OAuth 注册**：
   ```bash
   # GitHub OAuth Device Flow 登录

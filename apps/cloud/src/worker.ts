@@ -3,7 +3,7 @@
  *
  * Bindings (wrangler.toml):
  *   DB                       D1 database `token-island-cloud`
- *   ASSETS                   static assets in ./public (pixel fonts + OFL)
+ *   ASSETS                   static assets in ./public (fonts and product site)
  *   GITHUB_CLIENT_ID         GitHub OAuth App Client ID (Device Flow enabled)
  *   TOKEN_ISLAND_ADMIN_TOKEN optional secret: locks down legacy open registration
  *   TOKEN_ISLAND_ALLOW_REGISTER / TOKEN_ISLAND_PUBLIC_URL optional vars

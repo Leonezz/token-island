@@ -1,0 +1,6 @@
+/landing/*
+  X-Robots-Tag: noindex, nofollow
+  X-Content-Type-Options: nosniff
+
+/fonts/*
+  X-Robots-Tag: noindex, nofollow
