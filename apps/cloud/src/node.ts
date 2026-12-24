@@ -6,7 +6,7 @@
  *
  * This file is the only node-specific runtime glue: it adapts `node:http`
  * requests to the Web `Request`/`Response` handler in `api.ts`, wires the
- * `NodeStore` (built-in `node:sqlite`) and serves `public/fonts/*` from disk.
+ * `NodeStore` (built-in `node:sqlite`) and serves fonts and site assets from disk.
  * The Cloudflare Worker entry (`worker.ts`) shares everything above that.
  *
  * Exits non-zero on boot failure (port in use, unwritable database) and shuts
@@ -23,7 +23,6 @@ import { MAX_BODY_BYTES, MAX_REGISTER_BODY_BYTES } from './validate.js';
 import { NodeStore } from './store/node-store.js';
 
 const PUBLIC_DIR = fileURLToPath(new URL('../public/', import.meta.url));
-const FONTS_DIR = resolve(PUBLIC_DIR, 'fonts');
 /** Node buffers request bodies itself; this hard cap precedes the api.ts limits. */
 const BODY_HARD_LIMIT = Math.max(MAX_BODY_BYTES, MAX_REGISTER_BODY_BYTES) + 64 * 1024;
 
@@ -35,11 +34,11 @@ const CONTENT_TYPES: Record<string, string> = {
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
 };
 
-/** Static `/fonts/*` server with traversal protection. */
+/** Serve only the two static asset directories, never the whole public tree. */
 export function createStaticAssets(): AssetFetcher {
-  const base = FONTS_DIR + sep;
   return {
     async fetch(request: Request): Promise<Response> {
       let pathname: string;
@@ -48,17 +47,19 @@ export function createStaticAssets(): AssetFetcher {
       } catch {
         return new Response(null, { status: 400 });
       }
-      if (!pathname.startsWith('/fonts/')) return new Response(null, { status: 404 });
+      const prefix = /^\/(fonts|landing)\//.exec(pathname);
+      if (!prefix) return new Response(null, { status: 404 });
+      const base = resolve(PUBLIC_DIR, prefix[1]!) + sep;
       let relative: string;
       try {
-        relative = decodeURIComponent(pathname.slice('/fonts/'.length));
+        relative = decodeURIComponent(pathname.slice(prefix[0].length));
       } catch {
         return new Response(null, { status: 400 });
       }
       if (relative === '' || relative.includes('..') || relative.includes('\\') || relative.includes('\0')) {
         return new Response(null, { status: 404 });
       }
-      const filePath = resolve(FONTS_DIR, relative);
+      const filePath = resolve(base, relative);
       if (!filePath.startsWith(base)) return new Response(null, { status: 404 });
       try {
         const data = await readFile(filePath);
