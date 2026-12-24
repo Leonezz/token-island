@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 import { test } from 'node:test';
 import { EventAggregator } from '@token-island/core';
+import { loadConfig } from '../src/config.js';
 import { Store } from '../src/db.js';
 import { Scanner } from '../src/scanner.js';
 import {
@@ -9,8 +11,71 @@ import {
   cleanupDir,
   createTestHome,
   loadTestHomeConfig,
+  tempDir,
   writeClaudeSession,
 } from './helpers.js';
+
+test('scanner: Orca Claude profiles pick up isolated projects and transcripts, skipping aliases and unrelated logs', async (t) => {
+  const homeDir = tempDir('ti-orca-claude-');
+  const store = new Store(':memory:');
+  t.after(() => {
+    store.close();
+    cleanupDir(homeDir);
+  });
+  const orca = path.join(homeDir, '.config', 'orca');
+  const first = path.join(orca, 'claude-profiles', 'first', 'home');
+  const second = path.join(orca, 'claude-profiles', 'second', 'home');
+  const native = path.join(homeDir, '.claude');
+  writeClaudeSession(native, 'project', 'session.jsonl', [assistantLine('shared')]);
+  writeClaudeSession(first, 'project', 'session.jsonl', [assistantLine('shared'), assistantLine('first')]);
+  const transcripts = path.join(second, 'transcripts');
+  mkdirSync(transcripts, { recursive: true });
+  symlinkSync(path.join(native, 'projects'), path.join(second, 'projects'), 'junction');
+  symlinkSync(path.join(orca, 'missing'), path.join(orca, 'claude-profiles', 'broken'), 'junction');
+  writeFileSync(path.join(transcripts, 'session.jsonl'), assistantLine('second') + '\n');
+  writeFileSync(path.join(first, 'unrelated.jsonl'), assistantLine('ignored') + '\n');
+  const config = loadConfig({ env: {}, homeDir });
+  const scanner = new Scanner(store, new EventAggregator({ timezone: 'UTC' }), config);
+  const pass = await scanner.scanAll('claude');
+  assert.equal(pass.newEvents, 3);
+  assert.equal(pass.sources[0]?.filesScanned, 3);
+  assert.deepEqual(scanner.watchRoots(), [path.join(native, 'projects'), path.join(first, 'projects'), transcripts]);
+  assert.equal((await scanner.scanAll('claude')).bytesRead, 0);
+});
+
+test('scanner: per-source overrides and disabled sources exclude Orca, even under a custom data path', async (t) => {
+  const homeDir = tempDir('ti-orca-pinned-');
+  const store = new Store(':memory:');
+  t.after(() => {
+    store.close();
+    cleanupDir(homeDir);
+  });
+  const orca = path.join(homeDir, 'custom Orca');
+  const profile = path.join(orca, 'claude-profiles', 'a', 'home');
+  const pinned = path.join(homeDir, 'pinned');
+  writeClaudeSession(profile, 'project', 'session.jsonl', [assistantLine('orca')]);
+  writeClaudeSession(pinned, 'project', 'session.jsonl', [assistantLine('manual')]);
+  const sessions = path.join(orca, 'codex-accounts', 'a', 'home', 'sessions');
+  mkdirSync(sessions, { recursive: true });
+  mkdirSync(path.join(orca, 'agy-sessions', 'slot', 'brain'), { recursive: true });
+  const data = path.join(orca, 'managed-data-accounts', 'opencode', 'a', 'data', 'opencode');
+  mkdirSync(data, { recursive: true });
+  writeFileSync(path.join(data, 'opencode.db'), 'disabled');
+  const env = { TOKEN_ISLAND_HOME: homeDir, ORCA_USER_DATA_PATH: orca };
+  writeFileSync(path.join(homeDir, 'config.json'), JSON.stringify({
+    paths: { claude: pinned, antigravity: '~/manual-agy' },
+    sources: { codex: false, opencode: false },
+  }));
+  const scanner = new Scanner(store, new EventAggregator(), loadConfig({ env, homeDir }));
+  assert.equal((await scanner.scanAll()).newEvents, 1);
+  assert.deepEqual([...store.iterateEvents()].map((event) => event.id), ['claude:manual']);
+  assert.deepEqual(scanner.watchRoots(), [path.join(pinned, 'projects')]);
+  writeFileSync(path.join(homeDir, 'config.json'), JSON.stringify({ paths: { codex: '~/custom-codex' } }));
+  const unpinned = new Scanner(store, new EventAggregator(), loadConfig({ env, homeDir }));
+  assert.equal((await unpinned.scanAll('claude')).newEvents, 1);
+  assert.ok(unpinned.watchRoots().includes(path.join(profile, 'projects')));
+  assert.ok(!unpinned.watchRoots().includes(sessions));
+});
 
 test('scanner: incremental claude scan persists offsets and never duplicates rows', async () => {
   const home = createTestHome();
@@ -144,7 +209,6 @@ test('scanner: codex incremental scan continues the model/session state', async 
   const home = createTestHome();
   try {
     const dir = `${home.codexDir}/sessions/2026/11/20`;
-    const { mkdirSync } = await import('node:fs');
     mkdirSync(dir, { recursive: true });
     const file = `${dir}/rollout-2026-11-20T09-00-00-01c0ffee-1111-2222-3333-444455556666.jsonl`;
     writeFileSync(file, '');

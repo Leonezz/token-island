@@ -34,7 +34,8 @@
 
 ## 核心功能
 
-- **多 Agent 统一统计**：自动增量解析本地 **Claude Code**（`~/.claude`）、**OpenAI Codex**（`~/.codex`）、**OpenCode**（`~/.local/share/opencode`）与 **DeepSeek Harness**（`~/.dsh`）日志，汇总输入、缓存读/写、输出、推理 Token 及按公开价目表估算的花费。
+- **多 Agent 统一统计**：自动增量解析本地 **Claude Code**、**OpenAI Codex**、**OpenCode**、**DeepSeek Harness** 和 **Google Antigravity** 日志，汇总输入、缓存读/写、输出、推理 Token 及按公开价目表估算的花费。
+- **隔离目录自动发现**：支持 Orca 的 Codex、Claude Code、OpenCode 和 Antigravity 独立账号或会话目录，也支持 T3 Code 的 Antigravity 目录。用量按底层 Agent 归类，多个目录中的同一条记录只计一次。
 - **macOS 原生交互式灵动岛**：平时完全隐身于顶部刘海传感器区域（零遮挡、无 Dock 图标、不抢焦点），移入或点击即无缝贴顶展开；支持**点击 14 天柱状图聚焦任意单日数据**、切换 **Models / Agent Apps / Projects** 三大维度，并可**点击任意条目展开底层 Token 拆分与关联子明细**。
 - **Local / Remote 双模式与自动保活**：在 `Preferences`（`⌘,`）中可随时配置服务端 URL 并切换 **Local / Remote** 模式；选择 **Local** 时由 `TokenIsland.app` 自动拉起并守护保活内置的本地 Collector 服务，选择 **Remote** 时可直接拉取远端 Cloud 或 Collector 数据。
 - **隐私本地优先 + 可选云端徽章**：原始会话日志与代码路径永远留在本地；可选部署 **Cloudflare Workers + D1** 或 **Node + SQLite** 云端，生成公开看板（`/u/:user`）与 GitHub README 矢量 SVG（`badge.svg` / `card.svg` / `chart.svg`）。
@@ -149,7 +150,7 @@ node bin/tokenisland.mjs export --cloud http://127.0.0.1:47117 --user <你的用
   "timezone": "auto",
   "backfillDays": 30,
   "scanIntervalMs": 2000,
-  "sources": { "claude": true, "codex": true, "opencode": true, "dsh": true },
+  "sources": { "claude": true, "codex": true, "opencode": true, "dsh": true, "antigravity": true },
   "prices": [
     { "match": "my-custom-model", "input": 0.5, "output": 1.5 }
   ],
@@ -163,6 +164,8 @@ node bin/tokenisland.mjs export --cloud http://127.0.0.1:47117 --user <你的用
   }
 }
 ```
+
+默认扫描 `~/.claude`、`~/.codex`、`~/.local/share/opencode`、`~/.dsh` 和 `~/.gemini/antigravity*`。macOS 上还会自动检查 `~/Library/Application Support/orca`。Orca 使用自定义数据目录时，可为采集器设置环境变量 `ORCA_USER_DATA_PATH`，填入该目录的绝对路径。手动设置某个 Agent 的路径（例如 `paths.codex`）会将该 Agent 的采集范围限定在指定目录。
 
 常用 CLI 命令（`node bin/tokenisland.mjs <command>`）：
 

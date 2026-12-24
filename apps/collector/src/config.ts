@@ -12,6 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { resolveTimezone } from '@token-island/core';
 import type { PriceOverride } from '@token-island/core';
+import { orcaDataDirs } from './sources/log-paths.mjs';
 
 export const DEFAULT_PORT = 47118;
 export const DEMO_PORT = 47119;
@@ -78,6 +79,7 @@ export interface LoadedConfig {
   liveWindowMs: number;
   sources: Record<CollectorSourceKey | 'gemini', boolean>;
   paths: CollectorPaths;
+  orcaDataDirs: string[];
   prices: PriceOverride[];
   cloud: CollectorCloudConfig;
   raw: RawConfigFile;
@@ -254,6 +256,7 @@ export function loadConfig(options: LoadConfigOptions = {}): LoadedConfig {
     liveWindowMs: clampInt(raw.liveWindowMs, DEFAULT_LIVE_WINDOW_MS, 60_000, 86_400_000),
     sources,
     paths,
+    orcaDataDirs: orcaDataDirs(homeDir, env),
     prices: normalizePrices(raw.prices),
     cloud: normalizeCloudConfig(raw.cloud, env),
     raw,

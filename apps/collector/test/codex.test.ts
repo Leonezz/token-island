@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import * as zlib from 'node:zlib';
 import { EventAggregator } from '@token-island/core';
+import { loadConfig } from '../src/config.js';
 import { Store } from '../src/db.js';
 import { Scanner } from '../src/scanner.js';
 import { scanCodexFile } from '../src/sources/codex.js';
@@ -107,6 +108,89 @@ test('codex fixture file is hand-written JSONL (no user data)', () => {
     assert.ok(lines.length >= 3);
     for (const line of lines) JSON.parse(line);
   }
+});
+
+test('codex: discovers Orca runtime and account homes, including archived-only and shared histories', async (t) => {
+  const homeDir = tempDir('ti-orca-codex-');
+  const store = new Store(':memory:');
+  t.after(() => {
+    store.close();
+    cleanupDir(homeDir);
+  });
+  const orca = path.join(homeDir, 'Library', 'Application Support', 'orca');
+  const runtime = path.join(orca, 'codex-runtime-home', 'home', 'sessions');
+  const account = path.join(orca, 'codex-accounts', 'a', 'home');
+  const archive = path.join(account, 'archived_sessions');
+  const native = path.join(homeDir, '.codex', 'sessions');
+  const config = loadConfig({ env: {}, homeDir });
+  const aggregator = new EventAggregator({ timezone: 'UTC' });
+  const scanner = new Scanner(store, aggregator, config);
+  const fixture = readFileSync(fixturePath('codex.jsonl'), 'utf8');
+  mkdirSync(runtime, { recursive: true });
+  mkdirSync(archive, { recursive: true });
+  writeFileSync(path.join(runtime, 'rollout-runtime.jsonl'), fixture);
+  writeFileSync(path.join(archive, 'rollout-archive.jsonl'), readFileSync(fixturePath('codex-subagent.jsonl')));
+  const first = await scanner.scanAll('codex');
+  assert.equal(first.newEvents, 5, 'no native .codex directory is required');
+  assert.deepEqual(scanner.watchRoots(), [runtime, archive]);
+  assert.equal(first.sources[0]?.enabled, true);
+
+  // A new account, a copied rollout and a linked history appear after launch.
+  const second = path.join(orca, 'codex-accounts', 'b', 'home', 'sessions');
+  mkdirSync(second, { recursive: true });
+  mkdirSync(native, { recursive: true });
+  symlinkSync(native, path.join(account, 'sessions'), 'junction');
+  writeFileSync(path.join(native, 'rollout-mirror.jsonl'), fixture);
+  const file = path.join(second, 'rollout-second.jsonl');
+  writeFileSync(file, fixture.replaceAll('01aaaabbbb', '02aaaabbbb'));
+  const added = await scanner.scanAll('codex');
+  assert.equal(added.newEvents, 4);
+  assert.equal(added.sources[0]?.filesScanned, 2, 'one read of each new physical file');
+  assert.deepEqual(scanner.watchRoots(), [native, runtime, archive, second]);
+  assert.equal((await scanner.scanAll('codex')).sources[0]?.filesScanned, 0);
+
+  appendFileSync(file, JSON.stringify({
+    timestamp: new Date().toISOString(), type: 'event_msg', ordinal: 9,
+    payload: {
+      type: 'token_count',
+      info: { last_token_usage: { input_tokens: 10, output_tokens: 3 } },
+      rate_limits: { limit_id: 'codex', primary: { used_percent: 27, window_minutes: 300 } },
+    },
+  }) + '\n');
+  assert.equal((await scanner.scanAll('codex')).newEvents, 1);
+  assert.equal(store.listQuotas()[0]?.windows[0]?.usedPercent, 27);
+  assert.equal(store.countEvents(), 10);
+  assert.equal(aggregator.finalize({ range: 'all' }).totals.totalTokens, 2 * 19_550 + 550 + 13);
+  assert.ok([...store.iterateEvents()].every((event) => event.source === 'codex'));
+});
+
+test('codex: discovers an Orca home with only a versioned index and no standard history directories', async (t) => {
+  const homeDir = tempDir('ti-orca-index-');
+  const store = new Store(':memory:');
+  t.after(() => {
+    store.close();
+    cleanupDir(homeDir);
+  });
+  const account = path.join(homeDir, '.local', 'share', 'orca', 'codex-accounts', 'indexed', 'home');
+  const rollout = path.join(account, 'history', 'rollout-indexed.jsonl');
+  mkdirSync(path.dirname(rollout), { recursive: true });
+  writeFileSync(rollout, readFileSync(fixturePath('codex-subagent.jsonl')));
+  writeFileSync(path.join(account, 'state_5.sqlite'), '');
+  const dbPath = path.join(account, 'state_10.sqlite');
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec('CREATE TABLE threads (rollout_path TEXT, tokens_used INTEGER, updated_at INTEGER, updated_at_ms INTEGER)');
+    const now = Date.now();
+    db.prepare('INSERT INTO threads VALUES (?, ?, ?, ?)').run(rollout, 550, Math.floor(now / 1000), now);
+  } finally {
+    db.close();
+  }
+
+  const config = loadConfig({ homeDir, env: {} });
+  const scanner = new Scanner(store, new EventAggregator({ timezone: 'UTC' }), config);
+  assert.equal((await scanner.scanAll('codex')).newEvents, 1);
+  assert.deepEqual(scanner.watchRoots(), [dbPath]);
+  assert.equal((await scanner.scanAll('codex')).sources[0]?.filesScanned, 0);
 });
 
 test('codex: scans .jsonl.zst compressed rollouts, archived_sessions, state_5.sqlite index and skips duplicate snapshots', async () => {
