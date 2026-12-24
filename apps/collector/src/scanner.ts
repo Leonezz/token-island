@@ -21,10 +21,9 @@ import {
   discoverCodexFiles,
   isCompressedCodexFile,
   opencodeDatabaseParser,
-  resolveAntigravityRoots,
   scanAntigravityDbFile,
   scanAntigravityTranscriptFile,
-  sourceTargets,
+  sourceLogPaths,
 } from './sources/index.js';
 import type {
   CollectorSourceId,
@@ -75,9 +74,9 @@ function truncateError(error: unknown): string {
   return message.length > MAX_ERROR_LENGTH ? `${message.slice(0, MAX_ERROR_LENGTH)}…` : message;
 }
 
-async function discoverFiles(dir: string, match: (fileName: string) => boolean): Promise<DiscoveredFile[]> {
+async function discoverFiles(dirs: readonly string[], match: (fileName: string) => boolean): Promise<DiscoveredFile[]> {
   const files: DiscoveredFile[] = [];
-  const stack: Array<{ dir: string; depth: number }> = [{ dir, depth: 0 }];
+  const stack = dirs.map((dir) => ({ dir, depth: 0 }));
   while (stack.length > 0) {
     const current = stack.pop();
     if (!current) continue;
@@ -126,6 +125,7 @@ async function runPool<T, R>(items: readonly T[], limit: number, worker: (item: 
 
 export class Scanner {
   private readonly statuses: Map<SourceId, SourceStatus> = new Map();
+  private readonly scannedPaths = new Map<CollectorSourceId, string[]>();
   private running = false;
   private codexQuotaBootstrapped = false;
 
@@ -164,35 +164,27 @@ export class Scanner {
     return SOURCE_IDS.map((source) => ({ ...(this.statuses.get(source) as SourceStatus) }));
   }
 
-  /** Existing watch roots, exposed in the collector metadata for debugging. */
-  watchRoots(): string[] {
-    const roots = sourceTargets(this.config.paths)
-      .filter((target) => target.id !== 'antigravity' && existsSync(target.watchPath))
-      .map((target) => target.watchPath);
-    if (this.config.sources.codex) {
-      const archivedCodex = path.join(this.config.paths.codex, 'archived_sessions');
-      if (existsSync(archivedCodex) && !roots.includes(archivedCodex)) {
-        roots.push(archivedCodex);
-      }
-    }
-    if (this.config.sources.antigravity) {
-      for (const agyRoot of this.activeAntigravityRoots()) {
-        if (!roots.includes(agyRoot)) roots.push(agyRoot);
-      }
-    }
-    return roots;
+  private scanPaths(source: CollectorSourceId): string[] {
+    const paths = sourceLogPaths(this.config, source);
+    // Explicit Antigravity roots can also hold *.db directly. Keep them in
+    // discovery but only advertise active history directories to the widget.
+    const watched = source === 'antigravity'
+      ? paths.filter((root) =>
+          existsSync(path.join(root, 'conversations')) ||
+          existsSync(path.join(root, 'brain')) ||
+          path.basename(root) === 'conversations',
+        )
+      : paths;
+    this.scannedPaths.set(source, watched);
+    return paths;
   }
 
-  private activeAntigravityRoots(): string[] {
-    const explicit =
-      typeof this.config.raw.paths?.antigravity === 'string' &&
-      this.config.raw.paths.antigravity.trim().length > 0;
-    return resolveAntigravityRoots(this.config.paths.antigravity, explicit).filter(
-      (root) =>
-        existsSync(path.join(root, 'conversations')) ||
-        existsSync(path.join(root, 'brain')) ||
-        path.basename(root) === 'conversations',
-    );
+  /** Report the latest scan without re-enumerating Orca's per-chat directories on every HTTP request. */
+  watchRoots(): string[] {
+    return IMPLEMENTED_SOURCES.flatMap((source) => {
+      if (!this.scannedPaths.has(source)) this.scanPaths(source);
+      return this.scannedPaths.get(source) ?? [];
+    });
   }
 
   stats(): { events: number; lastEventAt: number | null } {
@@ -262,8 +254,11 @@ export class Scanner {
         this.codexQuotaBootstrapped = true;
         const hasCodexQuota = this.store.listQuotas().some((q) => q.source === 'codex');
         if (!hasCodexQuota) {
-          const seeded = await bootstrapCodexQuotas(this.config.paths.codex);
-          if (seeded.length > 0) this.store.upsertQuotas(seeded);
+          for (const dir of this.scannedPaths.get('codex') ?? []) {
+            if (path.basename(dir) !== 'sessions') continue;
+            const seeded = await bootstrapCodexQuotas(path.dirname(dir));
+            if (seeded.length > 0) this.store.upsertQuotas(seeded);
+          }
         }
       }
       await scanQuotaDropDir(path.join(this.config.home, 'quotas'), this.store);
@@ -314,10 +309,7 @@ export class Scanner {
       status.error = null;
       return this.emptyStats('antigravity');
     }
-    const explicit =
-      typeof this.config.raw.paths?.antigravity === 'string' &&
-      this.config.raw.paths.antigravity.trim().length > 0;
-    const candidateRoots = resolveAntigravityRoots(this.config.paths.antigravity, explicit);
+    const candidateRoots = this.scanPaths('antigravity');
     const { dbFiles, transcriptFiles } = await discoverAntigravityFiles(candidateRoots);
     const hasActiveSurface =
       dbFiles.length > 0 ||
@@ -468,49 +460,48 @@ export class Scanner {
   private async scanOpencode(ctx: SourceContext): Promise<SourceScanStats> {
     const startedAt = Date.now();
     const status = this.statusFor('opencode');
-    const watchPath = path.join(this.config.paths.opencode, 'opencode.db');
-    if (!existsSync(watchPath)) {
+    const databases = this.scanPaths('opencode');
+    if (databases.length === 0) {
       status.enabled = false;
       status.error = null;
       return this.emptyStats('opencode');
     }
     status.enabled = true;
-    const watermarkRaw = this.store.getKv('opencode.watermark');
-    const watermark = watermarkRaw ? Number.parseInt(watermarkRaw, 10) : 0;
+    const primary = path.join(this.config.paths.opencode, 'opencode.db');
     let newEvents = 0;
     let updatedEvents = 0;
     let error: string | null = null;
-    try {
-      const result = await opencodeDatabaseParser(
-        { ...ctx, dbPath: watchPath },
-        Number.isFinite(watermark) ? watermark : 0,
-      );
-      const inserted = this.store.insertEvents(result.events, ctx.prices);
-      if (inserted.inserted.length > 0) {
-        this.aggregator.addMany(inserted.inserted);
-        newEvents = inserted.inserted.length;
-        const latest = inserted.inserted.reduce((max, event) => Math.max(max, event.ts), 0);
-        status.events += newEvents;
-        status.lastEventAt = status.lastEventAt === null ? latest : Math.max(status.lastEventAt, latest);
-      }
-      if (inserted.updated.length > 0) {
+    for (const dbPath of databases) {
+      // Preserve the existing cursor for the primary DB. New accounts may have
+      // much older history and must start with their own watermark.
+      const key = dbPath === primary ? 'opencode.watermark' : `opencode.watermark:${dbPath}`;
+      const watermark = Number.parseInt(this.store.getKv(key) ?? '0', 10);
+      try {
+        const result = await opencodeDatabaseParser({ ...ctx, dbPath }, Number.isFinite(watermark) ? watermark : 0);
+        const inserted = this.store.insertEvents(result.events, ctx.prices);
+        if (inserted.inserted.length > 0) {
+          this.aggregator.addMany(inserted.inserted);
+          newEvents += inserted.inserted.length;
+          const latest = inserted.inserted.reduce((max, event) => Math.max(max, event.ts), 0);
+          status.events += inserted.inserted.length;
+          status.lastEventAt = status.lastEventAt === null ? latest : Math.max(status.lastEventAt, latest);
+        }
         for (const pair of inserted.updated) {
           this.aggregator.update(pair.previous, pair.next);
         }
-        updatedEvents = inserted.updated.length;
+        updatedEvents += inserted.updated.length;
+        this.store.setKv(key, String(result.watermark));
+      } catch (caught) {
+        error = truncateError(caught);
       }
-      this.store.setKv('opencode.watermark', String(result.watermark));
-      status.error = null;
-    } catch (caught) {
-      error = truncateError(caught);
-      status.error = error;
     }
+    status.error = error;
     return {
       source: 'opencode',
       enabled: true,
       newEvents,
       updatedEvents,
-      filesScanned: 1,
+      filesScanned: databases.length,
       filesPending: 0,
       bytesRead: 0,
       error,
@@ -525,24 +516,21 @@ export class Scanner {
   ): Promise<SourceScanStats> {
     const startedAt = Date.now();
     const status = this.statusFor(spec.id);
-    const root = this.config.paths[spec.id];
-    const watchPath = spec.watchDir(root);
-    const hasCodexSurface =
-      spec.id === 'codex' &&
-      (existsSync(watchPath) ||
-        existsSync(path.join(root, 'archived_sessions')) ||
-        existsSync(path.join(root, 'state_5.sqlite')));
-    if (!this.config.sources[spec.id] || (!existsSync(watchPath) && !hasCodexSurface)) {
+    const paths = this.scanPaths(spec.id);
+    if (paths.length === 0) {
       status.enabled = false;
       status.error = null;
       return this.emptyStats(spec.id);
     }
     status.enabled = true;
 
-    const files =
-      spec.id === 'codex'
-        ? await discoverCodexFiles(root, cutoff)
-        : await discoverFiles(watchPath, spec.match);
+    let files: DiscoveredFile[];
+    if (spec.id === 'codex') {
+      const homes = new Set(paths.map((dir) => path.dirname(dir)));
+      files = await discoverCodexFiles([...homes], cutoff);
+    } else {
+      files = await discoverFiles(paths, spec.match);
+    }
     const jobs: Array<{ file: DiscoveredFile; prior: StoredFileState | null }> = [];
     for (const file of files) {
       const prior = this.store.getFileState(file.path);

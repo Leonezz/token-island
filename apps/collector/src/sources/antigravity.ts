@@ -3,8 +3,7 @@
  *
  * Antigravity persists local session telemetry across surface directories under
  * `~/.gemini/` (`antigravity`, `antigravity-cli`, `antigravity-ide`, etc.) as
- * well as isolated provider roots under
- * `~/.t3/userdata/providers/antigravity/<instance>/<surface>`:
+ * well as isolated provider roots in T3 Code and Orca:
  *
  * 1. `conversations/<sessionId>.db` (SQLite, WAL mode — authoritative):
  *    Protobuf blobs in `gen_metadata` (and optional `steps`) carry exact
@@ -24,6 +23,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { UsageEvent } from '@token-island/core';
 import { readLinesFromOffset } from '../stream.js';
+import { orcaDataDirs, orcaLogPaths } from './log-paths.mjs';
 import type { DiscoveredFile, FileScanInput, FileScanResult, SourceContext } from './types.js';
 import {
   buildUsageEvent,
@@ -1329,10 +1329,14 @@ function discoverIsolatedAntigravityRoots(baseDir: string): string[] {
  * `<home>/.gemini/antigravity`; sibling surfaces (`antigravity-cli`,
  * `antigravity-ide`, `antigravity-backup`, `antigravity-acp`),
  * `<home>/.config/antigravity`, and T3 Code isolated provider directories
- * (`<home>/.t3/userdata/providers/antigravity/<instance>/<surface>`) are automatically
- * included when present.
+ * (`<home>/.t3/userdata/providers/antigravity/<instance>/<surface>`) and Orca's
+ * per-chat stores and account profiles are automatically included when present.
  */
-export function resolveAntigravityRoots(configuredRoot: string, explicitOverride: boolean): string[] {
+export function resolveAntigravityRoots(
+  configuredRoot: string,
+  explicitOverride: boolean,
+  orcaDirs?: readonly string[],
+): string[] {
   const candidates: string[] = [];
   if (explicitOverride) {
     candidates.push(configuredRoot);
@@ -1356,6 +1360,7 @@ export function resolveAntigravityRoots(configuredRoot: string, explicitOverride
     candidates.push(
       ...discoverIsolatedAntigravityRoots(path.join(homeDir, '.t3', 'userdata', 'providers', 'antigravity')),
     );
+    candidates.push(...orcaLogPaths('antigravity', orcaDirs ?? orcaDataDirs(homeDir, {})));
   }
 
   const existing: string[] = [];

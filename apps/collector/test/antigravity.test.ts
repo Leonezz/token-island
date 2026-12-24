@@ -547,6 +547,54 @@ test('antigravity: default config discovers T3 Code isolated antigravity-acp roo
   }
 });
 
+test('antigravity: Orca chat slots, ACP homes and profiles share SQLite precedence with T3 Code', async (t) => {
+  const homeDir = tempDir('ti-agy-orca-');
+  const store = new Store(':memory:');
+  t.after(() => {
+    store.close();
+    cleanupDir(homeDir);
+  });
+  const orca = path.join(homeDir, 'Library', 'Application Support', 'orca');
+  const slot = path.join(orca, 'agy-sessions', 'chat1');
+  const acp = path.join(orca, 'antigravity-agy-chat', 'antigravity-acp');
+  const legacy = path.join(orca, 'antigravity-chat', 'antigravity-acp');
+  const profile = path.join(orca, 'antigravity-profiles', 'acct', 'antigravity-cli');
+  const t3 = path.join(homeDir, '.t3', 'userdata', 'providers', 'antigravity', 't3', 'antigravity-acp');
+  const ts = Date.now() - 1000;
+  mkdirSync(path.join(slot, 'conversations'), { recursive: true });
+  const writer = new DatabaseSync(path.join(slot, 'conversations', 'shared.db'));
+  try {
+    writer.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)');
+    writer.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(0, pbGenMetadata({
+      responseModel: 'gemini-3.8-flash', tsMs: ts,
+      usage: { inputTokens: 900, totalOutputTokens: 100, responseId: 'orca-slot' },
+    }));
+  } finally {
+    writer.close();
+  }
+  const transcript = (root: string, session: string) => {
+    const logs = path.join(root, 'brain', session, '.system_generated', 'logs');
+    mkdirSync(logs, { recursive: true });
+    writeFileSync(path.join(logs, 'transcript.jsonl'), JSON.stringify({
+      step_index: 1, type: 'PLANNER_RESPONSE', created_at: new Date(ts).toISOString(),
+      model: 'gemini-3.8-flash', input_tokens: 90, output_tokens: 10,
+    }) + '\n');
+  };
+  transcript(t3, 'shared');
+  transcript(acp, 'shared');
+  transcript(legacy, 'old');
+  transcript(profile, 'profile');
+  transcript(path.join(orca, 'unrelated'), 'ignored');
+  const aggregator = new EventAggregator({ timezone: 'UTC' });
+  const scanner = new Scanner(store, aggregator, loadConfig({ env: {}, homeDir }));
+  assert.equal((await scanner.scanAll('antigravity')).newEvents, 3);
+  assert.equal(aggregator.finalize({ range: 'all' }).totals.totalTokens, 1200);
+  assert.deepEqual(new Set(scanner.watchRoots()), new Set([t3, slot, acp, legacy, profile]));
+  assert.equal((await scanner.scanAll('antigravity')).sources[0]?.filesScanned, 0);
+  transcript(path.join(orca, 'agy-sessions', 'chat2'), 'new');
+  assert.equal((await scanner.scanAll('antigravity')).newEvents, 1);
+});
+
 test('antigravity: explicit override stays isolated from sibling T3 roots unless pointed at T3 provider root', () => {
   const homeDir = tempDir('ti-agy-t3-override-');
   try {

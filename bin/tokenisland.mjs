@@ -31,6 +31,7 @@ import {
 import { homedir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { orcaDataDirs, orcaLogPaths } from '../apps/collector/src/sources/log-paths.mjs';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -1668,6 +1669,7 @@ function findFirstT3AntigravityRoot(baseDir) {
 function sourceRoots(config) {
   const overrides =
     config.paths && typeof config.paths === 'object' && !Array.isArray(config.paths) ? config.paths : {};
+  const orcaDirs = orcaDataDirs(homedir(), process.env);
   return Object.entries(DEFAULT_SOURCE_PATHS).map(([source, fallback]) => {
     let resolved = expandHome(typeof overrides[source] === 'string' ? overrides[source] : fallback);
     if (source === 'antigravity' && typeof overrides[source] !== 'string' && !existsSync(resolved)) {
@@ -1688,6 +1690,9 @@ function sourceRoots(config) {
         const t3Root = findFirstT3AntigravityRoot(expandHome('~/.t3/userdata/providers/antigravity'));
         if (t3Root) resolved = t3Root;
       }
+    }
+    if (!existsSync(resolved) && typeof overrides[source] !== 'string' && config.sources?.[source] !== false) {
+      resolved = orcaLogPaths(source, orcaDirs)[0] ?? resolved;
     }
     return {
       source,

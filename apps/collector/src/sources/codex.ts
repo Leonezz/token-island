@@ -17,6 +17,7 @@ import type { QuotaSnapshot, UsageEvent } from '@token-island/core';
 import { parseCodexRateLimits } from '../quotas.js';
 import { readLinesFromOffset } from '../stream.js';
 import { decompressZstdFile } from '../zstd.js';
+import { latestCodexStateDb } from './log-paths.mjs';
 import type { DiscoveredFile, FileScanInput, FileScanResult, JsonlSourceSpec, SourceContext } from './types.js';
 import {
   buildUsageEvent,
@@ -33,7 +34,6 @@ const TURN_CONTEXT_MARKER = Buffer.from('"turn_context"');
 const TOKEN_COUNT_MARKER = Buffer.from('"token_count"');
 const UUID_FILE_PATTERN =
   /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl(?:\.zst)?$/i;
-const STATE_DB_PATTERN = /^state_(\d+)\.sqlite$/;
 const YEAR_DIR_RE = /^\d{4}$/;
 const TWO_DIGIT_DIR_RE = /^\d{2}$/;
 
@@ -378,25 +378,11 @@ function canonicalKey(target: string): string {
 }
 
 async function locateLatestStateDb(codexRoot: string): Promise<string | null> {
-  let entries;
   try {
-    entries = await fs.readdir(codexRoot, { withFileTypes: true });
+    return latestCodexStateDb(codexRoot, await fs.readdir(codexRoot, { withFileTypes: true }));
   } catch {
     return null;
   }
-  let bestVersion = -1;
-  let bestPath: string | null = null;
-  for (const entry of entries) {
-    if (!entry.isFile()) continue;
-    const match = STATE_DB_PATTERN.exec(entry.name);
-    if (!match || !match[1]) continue;
-    const ver = Number.parseInt(match[1], 10);
-    if (Number.isFinite(ver) && ver > bestVersion) {
-      bestVersion = ver;
-      bestPath = path.join(codexRoot, entry.name);
-    }
-  }
-  return bestPath;
 }
 
 function resolveRolloutOnDisk(rawRolloutPath: string, codexRoot: string): string | null {
@@ -510,12 +496,15 @@ async function walkCodexDir(
 }
 
 /**
- * Discovers Codex `.jsonl` and `.jsonl.zst` rollout logs across `sessions/` and
- * `archived_sessions/`, using `state_*.sqlite` when present to skip zero-token
- * historical files while still catching brand-new live rollouts.
+ * Use each home's own index for pruning. Orca can also link one or both
+ * history directories into the system home, or index the same rollout twice.
  */
-export async function discoverCodexFiles(codexRoot: string, cutoffMs: number): Promise<DiscoveredFile[]> {
+export async function discoverCodexFiles(
+  roots: string | readonly string[],
+  cutoffMs: number,
+): Promise<DiscoveredFile[]> {
   const discovered = new Map<string, DiscoveredFile>();
+  const walked = new Set<string>();
   const addCandidate = async (filePath: string): Promise<void> => {
     const key = canonicalKey(filePath);
     if (discovered.has(key)) return;
@@ -528,27 +517,29 @@ export async function discoverCodexFiles(codexRoot: string, cutoffMs: number): P
     }
   };
 
-  const stateDbPath = await locateLatestStateDb(codexRoot);
-  const indexedPaths = stateDbPath ? queryStateDbRolloutPaths(stateDbPath, codexRoot, cutoffMs) : null;
-  if (indexedPaths !== null) {
-    for (const filePath of indexedPaths) {
-      await addCandidate(filePath);
+  for (const codexRoot of typeof roots === 'string' ? [roots] : roots) {
+    const stateDbPath = await locateLatestStateDb(codexRoot);
+    const indexedPaths = stateDbPath ? queryStateDbRolloutPaths(stateDbPath, codexRoot, cutoffMs) : null;
+    if (indexedPaths !== null) {
+      for (const filePath of indexedPaths) {
+        await addCandidate(filePath);
+      }
     }
-  }
 
-  // Pad by 2 days for timezone boundaries; only prune date directories when the SQLite index succeeded.
-  const minCalendarDate =
-    indexedPaths !== null && cutoffMs > 0
-      ? new Date(Math.max(0, cutoffMs - 2 * 86_400_000)).toISOString().slice(0, 10)
-      : null;
+    // Pad by 2 days for timezone boundaries; only prune when this home's index succeeded.
+    const minCalendarDate =
+      indexedPaths !== null && cutoffMs > 0
+        ? new Date(Math.max(0, cutoffMs - 2 * 86_400_000)).toISOString().slice(0, 10)
+        : null;
 
-  const sessionsDir = path.join(codexRoot, 'sessions');
-  if (existsSync(sessionsDir)) {
-    await walkCodexDir(sessionsDir, minCalendarDate, addCandidate);
-  }
-  const archivedDir = path.join(codexRoot, 'archived_sessions');
-  if (existsSync(archivedDir)) {
-    await walkCodexDir(archivedDir, null, addCandidate);
+    for (const name of ['sessions', 'archived_sessions']) {
+      const dir = path.join(codexRoot, name);
+      if (!existsSync(dir)) continue;
+      const key = canonicalKey(dir);
+      if (walked.has(key)) continue;
+      walked.add(key);
+      await walkCodexDir(dir, name === 'sessions' ? minCalendarDate : null, addCandidate);
+    }
   }
 
   const out = [...discovered.values()];

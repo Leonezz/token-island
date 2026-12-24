@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { EventAggregator } from '@token-island/core';
+import { loadConfig } from '../src/config.js';
 import { Store } from '../src/db.js';
+import { Scanner } from '../src/scanner.js';
 import { scanOpencodeDatabase } from '../src/sources/opencode.js';
 import { cleanupDir, fixturePath, makeContext, tempDir } from './helpers.js';
 
@@ -15,8 +18,8 @@ interface FixtureMessage {
   data: Record<string, unknown>;
 }
 
-function buildOpencodeDb(): string {
-  const dir = tempDir('ti-opencode-db-');
+function buildOpencodeDb(dir = tempDir('ti-opencode-db-')): string {
+  mkdirSync(dir, { recursive: true });
   const dbPath = path.join(dir, 'opencode.db');
   const fixture = JSON.parse(readFileSync(fixturePath('opencode-messages.json'), 'utf8')) as {
     messages: FixtureMessage[];
@@ -35,6 +38,42 @@ function buildOpencodeDb(): string {
   }
   return dbPath;
 }
+
+test('opencode: Orca stores have independent watermarks and one invalid DB cannot block other accounts', async (t) => {
+  const homeDir = tempDir('ti-orca-opencode-');
+  const store = new Store(':memory:');
+  t.after(() => {
+    store.close();
+    cleanupDir(homeDir);
+  });
+  const config = loadConfig({ env: {}, homeDir });
+  const scanner = new Scanner(store, new EventAggregator({ timezone: 'UTC' }), config);
+  const native = buildOpencodeDb(config.paths.opencode);
+  assert.equal((await scanner.scanAll('opencode')).newEvents, 2);
+  const nativeCursor = store.getKv('opencode.watermark');
+  assert.equal(nativeCursor, '1795400301000');
+
+  const accounts = path.join(homeDir, '.config', 'orca', 'managed-data-accounts', 'opencode');
+  const broken = path.join(accounts, 'a', 'data', 'opencode');
+  mkdirSync(broken, { recursive: true });
+  writeFileSync(path.join(broken, 'opencode.db'), 'not sqlite');
+  const older = buildOpencodeDb(path.join(accounts, 'b', 'data', 'opencode'));
+  const writer = new DatabaseSync(older);
+  try {
+    writer.exec("UPDATE message SET time_updated = time_updated - 86400000; UPDATE message SET id = 'orca_only' WHERE id = 'msg_oc_1'");
+  } finally {
+    writer.close();
+  }
+  const pass = await scanner.scanAll('opencode');
+  assert.ok(pass.sources[0]?.error);
+  assert.equal(pass.sources[0]?.filesScanned, 3);
+  assert.equal(pass.newEvents, 1, 'the previously seen message is still deduped across databases');
+  assert.equal(store.getKv('opencode.watermark'), nativeCursor);
+  assert.equal(store.getKv(`opencode.watermark:${older}`), String(Number(nativeCursor) - 86_400_000));
+  assert.equal((await scanner.scanAll('opencode')).newEvents, 0);
+  assert.equal(store.countEvents(), 3);
+  assert.deepEqual(scanner.watchRoots(), [native, path.join(broken, 'opencode.db'), older]);
+});
 
 test('opencode: parses assistant messages, reasoning folded into output, reported cost honoured', async () => {
   const dbPath = buildOpencodeDb();
